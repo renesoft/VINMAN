@@ -48,7 +48,13 @@
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>2.16.2</version>
+            <!-- версия берётся из BOM Spring Boot, чтобы не расходиться с jackson-core -->
+        </dependency>
+        <!-- JDBC-драйвер: приложение выполняет только SELECT в read-only транзакции -->
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
         </dependency>
     </dependencies>
 
