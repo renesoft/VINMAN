@@ -1,4 +1,4 @@
-package org.toltec.browsers_files.tunnel;
+package org.toltec.vinman.tunnel;
 
 import java.io.IOException;
 import java.io.InputStream;

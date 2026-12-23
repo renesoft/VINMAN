@@ -1,4 +1,4 @@
-package org.toltec.browsers_files.tunnel;
+package org.toltec.vinman.tunnel;
 
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;

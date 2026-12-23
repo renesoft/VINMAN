@@ -1,4 +1,4 @@
-package org.toltec.browsers_files.tunnel;
+package org.toltec.vinman.tunnel;
 
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
@@ -21,7 +21,7 @@ import org.springframework.stereotype.Component;
  * app.reverse-proxy.client.local-port=28703
  * }</pre>
  * После этого на машине A по адресу {@code http://A.A.A.A:28701/} открывается
- * страница приложения машины B (console.html/profiles.html), а на самой машине B
+ * страница приложения машины B (VINMAN), а на самой машине B
  * та же страница дополнительно доступна напрямую по {@code http://B:28703/}.
  */
 @Component

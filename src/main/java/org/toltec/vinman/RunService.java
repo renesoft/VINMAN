@@ -1,0 +1,205 @@
+package org.toltec.vinman;
+
+import org.springframework.stereotype.Service;
+
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ThreadLocalRandom;
+
+/** Кнопка "Получить VIN": повторяет один шаг vinner parse_list. */
+@Service
+public class RunService {
+    private final Store store;
+    private final DbService db;
+
+    public RunService(Store store, DbService db) {
+        this.store = store;
+        this.db = db;
+    }
+
+    public record Response(String status, String message, Map<String, Object> entry, String account, String apiUrl,
+                           List<QueryBuilder.Step> executed, List<QueryBuilder.Step> before,
+                           List<QueryBuilder.Scenario> outcomes, List<String> skipped) {
+    }
+
+    private record Candidate(Model.Account account, Model.Usage usage) {
+    }
+
+    public Response next(String profileId) throws SQLException {
+        synchronized (store) {
+            return doNext(store.profile(profileId));
+        }
+    }
+
+    private Response doNext(Model.Profile p) throws SQLException {
+        ZonedDateTime now = ZonedDateTime.now(ZoneId.of(p.timezone));
+        long epoch = now.toEpochSecond();
+        List<String> skipped = new ArrayList<>();
+        List<Candidate> candidates = new ArrayList<>();
+
+        for (Model.Account a : p.accounts) {
+            Model.Usage u = usage(a, now);
+            String label = accountKey(a);
+            if (!a.enabled) skipped.add(label + ": выключен");
+            else if (!ScheduleSupport.isWorkingTime(a, now)) skipped.add(label + ": нерабочее время (" + a.workFrom + "–" + a.workTo + ")");
+            else if (u.used >= a.dailyLimit) skipped.add(label + ": дневной лимит исчерпан (" + u.used + "/" + a.dailyLimit + ")");
+            else if (p.respectPause && u.useAfter > epoch) skipped.add(label + ": пауза до " + time(u.useAfter, p));
+            else candidates.add(new Candidate(a, u));
+        }
+        if (candidates.isEmpty()) {
+            return stop("no_account", p.accounts.isEmpty() ? "В конфигурации нет аккаунтов" : "Нет свободных аккаунтов", skipped);
+        }
+
+        String select = queueSql(p, candidates);
+        List<QueryBuilder.Step> executed = new ArrayList<>();
+        executed.add(new QueryBuilder.Step("Выбрать VIN из очереди", "VinQueue::getQueueItems", select));
+
+        try (Connection c = db.open(store.data().settings.db)) {
+            Map<String, Object> row = db.first(c, select);
+            if (row == null) {
+                return new Response("empty", "В очереди нет подходящих VIN", null, null, null,
+                        executed, List.of(), List.of(), skipped);
+            }
+            String vin = str(row.get("vin")).trim();
+            String brand = str(row.get("brand")).trim();
+            String catalog = str(row.get("catalog")).trim();
+            long queueId = ((Number) row.get("vin_queue_id")).longValue();
+
+            String cacheSql = "select data, format from vin_cache where vin = " + Sql.quote(vin)
+                    + " and cache_id = " + Sql.quote(p.cacheId) + ";";
+            String banSql = "select 1 as banned from vin_ban where vin = " + Sql.quote(vin)
+                    + " and cache_id = " + Sql.quote(p.cacheId) + ";";
+            executed.add(new QueryBuilder.Step("Проверить кэш результатов", "Cache::get", cacheSql));
+            boolean cached = db.first(c, cacheSql) != null;
+            boolean banned = false;
+            if (!cached) {
+                executed.add(new QueryBuilder.Step("Проверить чёрный список", "Ban::checkVin", banSql));
+                banned = db.first(c, banSql) != null;
+            }
+            if (cached || banned) {
+                QueryBuilder.Context ctx = new QueryBuilder.Context(vin, brand, catalog, p.cacheId, queueId,
+                        p.pool, "", null, 0, 0);
+                return new Response("skipped",
+                        cached ? "VIN уже есть в vin_cache: API не вызывается, VIN удаляется из очереди"
+                                : "VIN в vin_ban: API не вызывается, VIN удаляется из очереди",
+                        row, null, null, executed, List.of(QueryBuilder.removeFromQueue(ctx)), List.of(), skipped);
+            }
+
+            // Как AccountPool::getAccount: сортировка по давности, случайный из самых "отдохнувших" 20%
+            List<Candidate> fit = new ArrayList<>(candidates.stream()
+                    .filter(x -> RuleMatcher.matches(x.account().rules, vin, brand))
+                    .sorted(Comparator.comparingLong((Candidate x) -> x.usage().lastUsed))
+                    .toList());
+
+            while (!fit.isEmpty()) {
+                int top = (int) Math.ceil(fit.size() * 0.2);
+                Candidate chosen = fit.remove(ThreadLocalRandom.current().nextInt(top));
+                Model.Account a = chosen.account();
+                String key = accountKey(a);
+
+                String accountSql = "select account_id, use_after from account where pool = " + Sql.quote(p.pool)
+                        + " and date = current_date and name = " + Sql.quote(key) + ";";
+                Map<String, Object> accountRow = db.first(c, accountSql);
+                if (accountRow != null && accountRow.get("use_after") instanceof Number n && n.longValue() > epoch) {
+                    skipped.add(key + ": в таблице account пауза до " + time(n.longValue(), p));
+                    continue;
+                }
+                executed.add(new QueryBuilder.Step("Прочитать запись аккаунта", "AccountPool::getAccountByName", accountSql));
+
+                Model.Usage u = chosen.usage();
+                long interval = ScheduleSupport.intervalSeconds(a);
+                u.used++;
+                u.lastUsed = epoch;
+                u.useAfter = epoch + Math.round(interval * ThreadLocalRandom.current().nextDouble(0.8, 1.2));
+                store.save();
+
+                Long accountId = accountRow == null ? null : ((Number) accountRow.get("account_id")).longValue();
+                QueryBuilder.Context ctx = new QueryBuilder.Context(vin, brand, catalog, p.cacheId, queueId,
+                        p.pool, key, accountId, a.dailyLimit, u.useAfter);
+                return new Response("ok",
+                        "VIN передан аккаунту " + key + " (" + u.used + "/" + a.dailyLimit + " за сегодня, следующий по графику после "
+                                + time(u.useAfter, p) + ")",
+                        row, key, apiUrl(store.data().settings.api, a, vin), executed,
+                        QueryBuilder.beforeCall(ctx), QueryBuilder.outcomes(ctx, store.data().settings), skipped);
+            }
+            return new Response("no_account", "Для этого VIN нет подходящего аккаунта", row, null, null,
+                    executed, List.of(), List.of(), skipped);
+        }
+    }
+
+    private static Response stop(String status, String message, List<String> skipped) {
+        return new Response(status, message, null, null, null, List.of(), List.of(), List.of(), skipped);
+    }
+
+    /** VinQueue::getQueueItems с criteria: правила конфигурации И (правила любого свободного аккаунта). */
+    private String queueSql(Model.Profile p, List<Candidate> candidates) {
+        List<String> where = new ArrayList<>();
+        where.add("cache_id = " + Sql.quote(p.cacheId));
+        where.add("try_count < 3");
+        where.add("try_after < now()");
+        String own = RuleMatcher.toSql(p.rules);
+        if (own != null) where.add(own);
+        List<String> any = candidates.stream().map(c -> RuleMatcher.toSql(c.account().rules)).toList();
+        if (any.stream().noneMatch(java.util.Objects::isNull)) {
+            where.add("(" + String.join(" or ", any.stream().distinct().map(s -> "(" + s + ")").toList()) + ")");
+        }
+        where.add("added < now()");
+        return "select *\nfrom vin_queue\nwhere " + String.join("\n  and ", where)
+                + "\norder by priority, random()\nlimit 1;";
+    }
+
+    public Model.Usage usage(Model.Account a, ZonedDateTime now) {
+        Model.Usage u = store.data().usage.computeIfAbsent(a.id, k -> new Model.Usage());
+        String today = now.format(DateTimeFormatter.ISO_LOCAL_DATE);
+        if (!today.equals(u.date)) {
+            u.date = today;
+            u.used = 0;
+        }
+        return u;
+    }
+
+    public String accountKey(Model.Account a) {
+        return store.data().settings.api.accountTemplate
+                .replace("{login}", a.login.replace("-", ""))
+                .replace("{name}", a.accountName)
+                .replace("{postfix}", a.postfix);
+    }
+
+    private String apiUrl(Model.Api api, Model.Account a, String vin) {
+        StringBuilder url = new StringBuilder("http://").append(api.host).append(':').append(api.port)
+                .append(api.path.startsWith("/") ? api.path : "/" + api.path)
+                .append("?login=").append(enc(a.login))
+                .append("&account_name=").append(enc(a.accountName))
+                .append("&account=").append(enc(accountKey(a)))
+                .append("&password=").append(enc(a.password));
+        if (!a.proxy.isBlank()) url.append("&proxy=").append(enc(a.proxy));
+        return url.append("&locale=").append(enc(api.locale))
+                .append("&headless=").append(enc(api.headless))
+                .append("&keep=").append(enc(api.keep))
+                .append("&vin=").append(enc(vin))
+                .toString();
+    }
+
+    private static String enc(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String time(long epoch, Model.Profile p) {
+        return Instant.ofEpochSecond(epoch).atZone(ZoneId.of(p.timezone))
+                .format(DateTimeFormatter.ofPattern("dd.MM HH:mm"));
+    }
+
+    private static String str(Object o) {
+        return o == null ? "" : o.toString();
+    }
+}
