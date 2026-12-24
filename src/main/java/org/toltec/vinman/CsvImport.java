@@ -7,13 +7,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** CSV: login,account_name,password,proxy[,postfix,daily_limit,work_from,work_to,allow_wmi,deny_wmi,allow_brand,deny_brand] */
+/** CSV: login,account_name,password,proxy[,postfix,hourly_limit,work_from,work_to,allow_wmi,deny_wmi,allow_brand,deny_brand] */
 public final class CsvImport {
     private CsvImport() {
     }
 
     private static final List<String> DEFAULT_COLUMNS = List.of("login", "account_name", "password", "proxy",
-            "postfix", "daily_limit", "work_from", "work_to", "allow_wmi", "deny_wmi", "allow_brand", "deny_brand");
+            "postfix", "hourly_limit", "work_from", "work_to", "allow_wmi", "deny_wmi", "allow_brand", "deny_brand");
 
     public record Result(int added, int updated, List<String> errors) {
     }
@@ -53,12 +53,14 @@ public final class CsvImport {
                 a.accountName = name;
             }
             try {
-                String limit = row.getOrDefault("daily_limit", "");
-                if (!limit.isEmpty()) a.dailyLimit = Math.max(0, Integer.parseInt(limit));
+                String limit = row.getOrDefault("hourly_limit", "");
+                if (!limit.isEmpty()) a.hourlyLimit = Math.max(0, Integer.parseInt(limit));
                 String from = row.getOrDefault("work_from", "");
                 String to = row.getOrDefault("work_to", "");
                 if (!from.isEmpty()) a.workFrom = java.time.LocalTime.parse(from).toString();
                 if (!to.isEmpty()) a.workTo = java.time.LocalTime.parse(to).toString();
+                String daily = row.getOrDefault("daily_limit", ""); // CSV старого формата
+                if (limit.isEmpty() && !daily.isEmpty()) ScheduleSupport.migrateDailyLimit(a, Integer.parseInt(daily));
             } catch (RuntimeException e) {
                 errors.add("Строка " + (i + 1) + ": неверный лимит или время (формат 08:00)");
                 continue;

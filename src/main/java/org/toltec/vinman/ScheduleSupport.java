@@ -4,7 +4,7 @@ import java.time.Duration;
 import java.time.LocalTime;
 import java.time.ZonedDateTime;
 
-/** Рабочее окно аккаунта и расчёт темпа: лимит равномерно растягивается на окно. */
+/** Рабочее окно аккаунта и расчёт темпа: часовой лимит равномерно растягивается на час. */
 public final class ScheduleSupport {
     private ScheduleSupport() {
     }
@@ -25,6 +25,23 @@ public final class ScheduleSupport {
     }
 
     public static long intervalSeconds(Model.Account a) {
-        return a.dailyLimit <= 0 ? 0 : windowSeconds(a) / a.dailyLimit;
+        return a.hourlyLimit <= 0 ? 0 : 3600 / a.hourlyLimit;
+    }
+
+    public static boolean limitReached(Model.Account a, int used) {
+        return a.hourlyLimit > 0 && used >= a.hourlyLimit;
+    }
+
+    public static String limitText(Model.Account a) {
+        return a.hourlyLimit > 0 ? String.valueOf(a.hourlyLimit) : "∞";
+    }
+
+    /** Переводит старый дневной лимит в часовой с учётом длины рабочего окна. */
+    public static void migrateDailyLimit(Model.Account a, int daily) {
+        if (daily <= 0) { // раньше 0 означал "не выдавать"
+            a.enabled = false;
+            return;
+        }
+        a.hourlyLimit = (int) Math.ceil(daily * 3600.0 / windowSeconds(a));
     }
 }

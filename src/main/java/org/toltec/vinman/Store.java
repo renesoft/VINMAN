@@ -28,6 +28,13 @@ public class Store {
             this.data = Files.exists(file)
                     ? mapper.readValue(file.toFile(), Model.Data.class)
                     : new Model.Data();
+            for (Model.Profile p : data.profiles) {
+                for (Model.Account a : p.accounts) {
+                    if (a.legacyDailyLimit == null) continue;
+                    ScheduleSupport.migrateDailyLimit(a, a.legacyDailyLimit);
+                    a.legacyDailyLimit = null;
+                }
+            }
         } catch (IOException e) {
             throw new UncheckedIOException("Не удалось прочитать " + file.toAbsolutePath(), e);
         }

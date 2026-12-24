@@ -42,7 +42,7 @@ public class RunService {
     }
 
     private Response doNext(Model.Profile p) throws SQLException {
-        ZonedDateTime now = ZonedDateTime.now(ZoneId.of(p.timezone));
+        ZonedDateTime now = ZonedDateTime.now(); // время сервера
         long epoch = now.toEpochSecond();
         List<String> skipped = new ArrayList<>();
         List<Candidate> candidates = new ArrayList<>();
@@ -52,8 +52,8 @@ public class RunService {
             String label = accountKey(a);
             if (!a.enabled) skipped.add(label + ": выключен");
             else if (!ScheduleSupport.isWorkingTime(a, now)) skipped.add(label + ": нерабочее время (" + a.workFrom + "–" + a.workTo + ")");
-            else if (u.used >= a.dailyLimit) skipped.add(label + ": дневной лимит исчерпан (" + u.used + "/" + a.dailyLimit + ")");
-            else if (p.respectPause && u.useAfter > epoch) skipped.add(label + ": пауза до " + time(u.useAfter, p));
+            else if (ScheduleSupport.limitReached(a, u.used)) skipped.add(label + ": часовой лимит исчерпан (" + u.used + "/" + a.hourlyLimit + ")");
+            else if (p.respectPause && a.hourlyLimit > 0 && u.useAfter > epoch) skipped.add(label + ": пауза до " + time(u.useAfter));
             else candidates.add(new Candidate(a, u));
         }
         if (candidates.isEmpty()) {
@@ -111,7 +111,7 @@ public class RunService {
                         + " and date = current_date and name = " + Sql.quote(key) + ";";
                 Map<String, Object> accountRow = db.first(c, accountSql);
                 if (accountRow != null && accountRow.get("use_after") instanceof Number n && n.longValue() > epoch) {
-                    skipped.add(key + ": в таблице account пауза до " + time(n.longValue(), p));
+                    skipped.add(key + ": в таблице account пауза до " + time(n.longValue()));
                     continue;
                 }
                 executed.add(new QueryBuilder.Step("Прочитать запись аккаунта", "AccountPool::getAccountByName", accountSql));
@@ -125,10 +125,10 @@ public class RunService {
 
                 Long accountId = accountRow == null ? null : ((Number) accountRow.get("account_id")).longValue();
                 QueryBuilder.Context ctx = new QueryBuilder.Context(vin, brand, catalog, p.cacheId, queueId,
-                        p.pool, key, accountId, a.dailyLimit, u.useAfter);
+                        p.pool, key, accountId, maxUsage(a), u.useAfter);
                 return new Response("ok",
-                        "VIN передан аккаунту " + key + " (" + u.used + "/" + a.dailyLimit + " за сегодня, следующий по графику после "
-                                + time(u.useAfter, p) + ")",
+                        "VIN передан аккаунту " + key + " (" + u.used + "/" + ScheduleSupport.limitText(a) + " за этот час"
+                                + (interval > 0 ? ", следующий по графику после " + time(u.useAfter) : "") + ")",
                         row, key, apiUrl(store.data().settings.api, a, vin), executed,
                         QueryBuilder.beforeCall(ctx), QueryBuilder.outcomes(ctx, store.data().settings), skipped);
             }
@@ -160,9 +160,9 @@ public class RunService {
 
     public Model.Usage usage(Model.Account a, ZonedDateTime now) {
         Model.Usage u = store.data().usage.computeIfAbsent(a.id, k -> new Model.Usage());
-        String today = now.format(DateTimeFormatter.ISO_LOCAL_DATE);
-        if (!today.equals(u.date)) {
-            u.date = today;
+        String hour = now.format(DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH"));
+        if (!hour.equals(u.hour)) {
+            u.hour = hour;
             u.used = 0;
         }
         return u;
@@ -194,8 +194,14 @@ public class RunService {
         return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
-    private static String time(long epoch, Model.Profile p) {
-        return Instant.ofEpochSecond(epoch).atZone(ZoneId.of(p.timezone))
+    /** max_usage в таблице account - суточный: часовой лимит × часы окна. */
+    private static int maxUsage(Model.Account a) {
+        if (a.hourlyLimit <= 0) return 999999;
+        return (int) Math.min(999999L, a.hourlyLimit * ((ScheduleSupport.windowSeconds(a) + 3599) / 3600));
+    }
+
+    private static String time(long epoch) {
+        return Instant.ofEpochSecond(epoch).atZone(ZoneId.systemDefault())
                 .format(DateTimeFormatter.ofPattern("dd.MM HH:mm"));
     }
 

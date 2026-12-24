@@ -1,6 +1,7 @@
 package org.toltec.vinman;
 
-import java.time.ZoneId;
+import com.fasterxml.jackson.annotation.JsonProperty;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -60,7 +61,6 @@ public final class Model {
         public String pool = "VAG";
         /** cache_id таблиц vin_queue / vin_cache / vin_ban */
         public String cacheId = "etka_xml";
-        public String timezone = ZoneId.systemDefault().getId();
         public boolean respectPause = false;
         public Rules rules = new Rules();
         public List<Account> accounts = new ArrayList<>();
@@ -74,7 +74,11 @@ public final class Model {
         public String proxy = "";
         public String postfix = "";
         public boolean enabled = true;
-        public int dailyLimit = 30;
+        /** Кодов за календарный час (время сервера); 0 - без лимита */
+        public int hourlyLimit = 3;
+        /** Дневной лимит из старых версий: только читается и пересчитывается в часовой */
+        @JsonProperty(value = "dailyLimit", access = JsonProperty.Access.WRITE_ONLY)
+        public Integer legacyDailyLimit;
         public String workFrom = "08:00";
         public String workTo = "20:00";
         /** 1 = понедельник ... 7 = воскресенье */
@@ -83,7 +87,8 @@ public final class Model {
     }
 
     public static class Usage {
-        public String date = "";
+        /** Час, за который посчитан used: yyyy-MM-ddTHH */
+        public String hour = "";
         public int used;
         public long lastUsed;
         public long useAfter;

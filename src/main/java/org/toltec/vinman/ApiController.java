@@ -39,12 +39,15 @@ public class ApiController {
     public record ProfileView(Model.Profile profile, List<AccountView> accounts) {
     }
 
-    public record State(Model.Settings settings, List<ProfileView> profiles) {
+    public record ServerTime(long epochMillis, int offsetSeconds, String zone) {
+    }
+
+    public record State(Model.Settings settings, List<ProfileView> profiles, ServerTime server) {
     }
 
     public static class Bulk {
         public List<String> ids = new ArrayList<>();
-        public Integer dailyLimit;
+        public Integer hourlyLimit;
         public String workFrom;
         public String workTo;
         public List<Integer> workDays;
@@ -61,13 +64,14 @@ public class ApiController {
     @GetMapping("/state")
     public State state() {
         synchronized (store) {
+            ZonedDateTime now = ZonedDateTime.now();
             List<ProfileView> profiles = store.data().profiles.stream().map(p -> {
-                ZonedDateTime now = ZonedDateTime.now(ZoneId.of(p.timezone));
                 return new ProfileView(p, p.accounts.stream().map(a -> new AccountView(a, run.accountKey(a),
                         run.usage(a, now).used, ScheduleSupport.intervalSeconds(a),
                         ScheduleSupport.isWorkingTime(a, now))).toList());
             }).toList();
-            return new State(store.data().settings, profiles);
+            return new State(store.data().settings, profiles, new ServerTime(now.toInstant().toEpochMilli(),
+                    now.getOffset().getTotalSeconds(), ZoneId.systemDefault().getId()));
         }
     }
 
@@ -87,7 +91,6 @@ public class ApiController {
     @PostMapping("/profiles")
     public Map<String, String> createProfile(@RequestBody Model.Profile profile) {
         synchronized (store) {
-            ZoneId.of(profile.timezone);
             profile.id = Store.newId();
             profile.accounts = new ArrayList<>();
             store.data().profiles.add(profile);
@@ -101,11 +104,9 @@ public class ApiController {
     public void updateProfile(@PathVariable("id") String id, @RequestBody Model.Profile in) {
         synchronized (store) {
             Model.Profile p = store.profile(id);
-            ZoneId.of(in.timezone);
             p.name = in.name;
             p.pool = in.pool;
             p.cacheId = in.cacheId;
-            p.timezone = in.timezone;
             p.respectPause = in.respectPause;
             p.rules = in.rules;
             store.save();
@@ -153,7 +154,7 @@ public class ApiController {
                     store.data().usage.remove(a.id);
                     continue;
                 }
-                if (bulk.dailyLimit != null) a.dailyLimit = Math.max(0, bulk.dailyLimit);
+                if (bulk.hourlyLimit != null) a.hourlyLimit = Math.max(0, bulk.hourlyLimit);
                 if (bulk.workFrom != null) a.workFrom = bulk.workFrom;
                 if (bulk.workTo != null) a.workTo = bulk.workTo;
                 if (bulk.workDays != null) a.workDays = bulk.workDays;
@@ -185,6 +186,7 @@ public class ApiController {
         }
         LocalTime.parse(a.workFrom);
         LocalTime.parse(a.workTo);
+        a.hourlyLimit = Math.max(0, a.hourlyLimit);
     }
 
     @ExceptionHandler(SQLException.class)

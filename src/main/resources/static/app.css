@@ -44,6 +44,9 @@ table{width:100%;border-collapse:collapse}
 th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);padding:10px;border-bottom:2px solid var(--line)}
 td{padding:10px;border-bottom:1px solid var(--line);vertical-align:top}
 tbody tr:hover{background:#f8faff}
+tr.group,tbody tr.group:hover{background:var(--blue2);cursor:pointer}
+.toggle{background:none;border:0;padding:0;margin-right:12px;font-weight:700;color:var(--text)}
+.clock{margin-left:auto;font-size:12px;color:var(--muted)}.clock b{font-size:16px;color:var(--text);margin:0 8px;font-variant-numeric:tabular-nums}
 .pill{display:inline-block;padding:1px 9px;border-radius:99px;font-size:12px;font-weight:600;background:#eef1f6;color:var(--muted);white-space:nowrap}
 .pill.on{background:#e2f5ec;color:var(--green)}.pill.wait{background:#fdf1da;color:var(--amber)}
 .tag{font-size:11px;background:#fdf1da;color:var(--amber);border-radius:99px;padding:2px 9px;margin-left:8px;vertical-align:middle}

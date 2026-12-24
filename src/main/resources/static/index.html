@@ -21,6 +21,7 @@
 <main>
   <header>
     <h1 id="title">Пульт</h1>
+    <div class="clock">Время сервера <b class="serverTime">—</b><small id="serverZone"></small></div>
     <label class="picker">Конфигурация <select id="profileSelect"></select></label>
   </header>
 
@@ -54,12 +55,11 @@
         <label>Название<input name="name" required></label>
         <label>Pool<input name="pool" list="pools" required></label>
         <label>cache_id<input name="cacheId" required></label>
-        <label>Часовой пояс<input name="timezone" required></label>
         <label>Разрешённые WMI<input name="allowWmi" placeholder="WVW, WAU, TM?"></label>
         <label>Запрещённые WMI<input name="denyWmi" placeholder="LFV, LSV"></label>
         <label>Разрешённые BRAND<input name="allowBrand" placeholder="vw, audi"></label>
         <label>Запрещённые BRAND<input name="denyBrand" placeholder="porsche"></label>
-        <label class="check wide"><input type="checkbox" name="respectPause"> Соблюдать паузы между кодами (окно работы ÷ дневной лимит)</label>
+        <label class="check wide"><input type="checkbox" name="respectPause"> Соблюдать паузы между кодами (1 час ÷ часовой лимит)</label>
         <div class="wide"><button class="primary">Сохранить конфигурацию</button></div>
       </form>
       <datalist id="pools"><option>VAG</option><option>BMW</option><option>Porsche</option><option>Renault</option><option>PeugeotCitroen</option><option>GM</option></datalist>
@@ -67,22 +67,24 @@
 
     <div class="card" id="accountsCard">
       <div class="row between"><h2>Аккаунты</h2>
-        <div class="row"><button id="openCsv" class="ghost">Импорт CSV</button><button id="addAccount" class="primary">+ Аккаунт</button></div></div>
+        <div class="row"><button id="expandAll" class="ghost">Развернуть все</button><button id="collapseAll" class="ghost">Свернуть все</button><button id="openCsv" class="ghost">Импорт CSV</button><button id="addAccount" class="primary">+ Аккаунт</button></div></div>
       <div class="bulk" id="bulk" hidden>
         <b id="selectedCount"></b>
-        <label>Дневной лимит<input type="number" min="0" id="bLimit"></label>
+        <label>Лимит в час (0 = ∞)<input type="number" min="0" id="bLimit"></label>
         <label>С<input type="time" id="bFrom"></label>
         <label>До<input type="time" id="bTo"></label>
         <label>Дни (1–7)<input id="bDays" placeholder="1,2,3,4,5"></label>
         <label>Постфикс<input id="bPostfix" placeholder="-grinch"></label>
         <button id="bApply" class="primary">Применить</button>
+        <button data-bulk="always" class="ghost">Круглосуточно без ограничений</button>
         <button data-bulk="enable" class="ghost">Включить</button>
         <button data-bulk="disable" class="ghost">Выключить</button>
         <button data-bulk="reset" class="ghost">Сбросить счётчики</button>
         <button data-bulk="delete" class="danger">Удалить</button>
       </div>
+      <p class="muted small">Время работы задаётся по времени сервера: <b class="serverTime">—</b>. Круглосуточно: «с» и «до» одинаковые (00:00–00:00), все дни 1–7. Лимит 0 = без ограничения.</p>
       <div class="scroll"><table>
-        <thead><tr><th><input type="checkbox" id="all"></th><th>Аккаунт</th><th>Proxy</th><th>Правила</th><th>График</th><th>Сегодня</th><th>Статус</th><th></th></tr></thead>
+        <thead><tr><th><input type="checkbox" id="all"></th><th>Аккаунт</th><th>Proxy</th><th>Правила</th><th>График</th><th>За этот час</th><th>Статус</th><th></th></tr></thead>
         <tbody id="accounts"></tbody>
       </table></div>
     </div>
@@ -170,10 +172,12 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
       <label>password<input name="password" type="password" required></label>
       <label>proxy<input name="proxy" placeholder="localhost:10802"></label>
       <label>Постфикс<input name="postfix" placeholder="-grinch"></label>
-      <label>Дневной лимит<input name="dailyLimit" type="number" min="0" required></label>
+      <label>Часовой лимит (0 = без лимита)<input name="hourlyLimit" type="number" min="0" required></label>
+      <label class="check wide"><input type="checkbox" name="always"> Работать круглосуточно без ограничений (все дни, без часового лимита)</label>
       <label>Работает с<input name="workFrom" type="time" required></label>
       <label>до<input name="workTo" type="time" required></label>
       <label class="wide">Дни недели (1 = Пн)<input name="workDays"></label>
+      <p class="wide muted small">Сейчас на сервере: <b class="serverTime">—</b></p>
       <label>Разрешённые WMI<input name="allowWmi"></label>
       <label>Запрещённые WMI<input name="denyWmi"></label>
       <label>Разрешённые BRAND<input name="allowBrand"></label>
@@ -186,7 +190,7 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
 
 <dialog id="csvDialog">
   <h2>Импорт аккаунтов из CSV</h2>
-  <p class="muted small">Колонки: login, account_name, password, proxy, postfix, daily_limit, work_from, work_to, allow_wmi, deny_wmi, allow_brand, deny_brand.
+  <p class="muted small">Колонки: login, account_name, password, proxy, postfix, hourly_limit (0 = без лимита), work_from, work_to, allow_wmi, deny_wmi, allow_brand, deny_brand.
     Обязательны первые три. Разделитель «,» или «;», списки внутри ячейки через «|». Существующий login + account_name обновляется.</p>
   <input type="file" id="csvFile" accept=".csv,.txt">
   <textarea id="csvText" rows="10" placeholder="login,account_name,password,proxy,postfix&#10;lv-000000,admin1,secret,localhost:10802,-grinch"></textarea>

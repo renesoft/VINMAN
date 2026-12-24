@@ -5,6 +5,32 @@ const list = s => s.split(/[,\s|]+/).filter(Boolean);
 const days = s => list(s).map(Number).filter(d => d >= 1 && d <= 7);
 const RULES = ['allowWmi', 'denyWmi', 'allowBrand', 'denyBrand'];
 let state, profileId = null, editing = null, selected = new Set();
+let clockDelta = 0, clockOffset = 0;
+const ALWAYS = {hourlyLimit: 0, workFrom: '00:00', workTo: '00:00', workDays: [1, 2, 3, 4, 5, 6, 7]};
+const isAlways = a => !a.hourlyLimit && a.workFrom === a.workTo && new Set(a.workDays).size === 7;
+const limitReached = (a, used) => a.hourlyLimit > 0 && used >= a.hourlyLimit;
+
+// свёрнутые блоки запоминаются в браузере
+const COLLAPSE_KEY = 'vinman.collapsed';
+let collapsed = new Set();
+try { collapsed = new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY)) || []); } catch (e) { /* хранилище недоступно */ }
+const groupKey = login => JSON.stringify([profileId, login]);
+function saveCollapsed() {
+  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...collapsed])); } catch (e) { /* хранилище недоступно */ }
+}
+
+function syncClock(server) {
+  clockDelta = server.epochMillis - Date.now();
+  clockOffset = server.offsetSeconds * 1000;
+  const min = Math.abs(server.offsetSeconds / 60);
+  $('#serverZone').textContent = `${server.zone}, UTC${server.offsetSeconds < 0 ? '−' : '+'}${Math.floor(min / 60)}${min % 60 ? ':' + String(min % 60).padStart(2, '0') : ''}`;
+  tick();
+}
+function tick() {
+  if (!state) return;
+  const iso = new Date(Date.now() + clockDelta + clockOffset).toISOString();
+  $$('.serverTime').forEach(el => el.textContent = `${iso.slice(8, 10)}.${iso.slice(5, 7)} ${iso.slice(11, 19)}`);
+}
 
 async function api(path, method = 'GET', body) {
   const res = await fetch('/api' + path, {method, headers: body ? {'Content-Type': 'application/json'} : {}, body: body && JSON.stringify(body)});
@@ -25,6 +51,7 @@ const current = () => state.profiles.find(p => p.profile.id === profileId);
 
 async function load() {
   state = await api('/state');
+  syncClock(state.server);
   if (!current()) profileId = state.profiles[0]?.profile.id ?? null;
   render();
 }
@@ -35,7 +62,7 @@ function render() {
   const view = current(), p = view?.profile, f = $('#profileForm');
   f.reset();
   if (p) {
-    for (const k of ['name', 'pool', 'cacheId', 'timezone']) f[k].value = p[k];
+    for (const k of ['name', 'pool', 'cacheId']) f[k].value = p[k];
     for (const k of RULES) f[k].value = p.rules[k].join(', ');
     f.respectPause.checked = p.respectPause;
   }
@@ -44,14 +71,7 @@ function render() {
   $('#next').disabled = !p;
   const acc = view?.accounts ?? [];
   selected = new Set([...selected].filter(id => acc.some(a => a.account.id === id)));
-  const active = acc.filter(a => a.account.enabled);
-  const plan = active.reduce((s, a) => s + a.account.dailyLimit, 0);
-  const used = active.reduce((s, a) => s + a.used, 0);
-  $('#stats').innerHTML = [['Аккаунтов включено', `${active.length} / ${acc.length}`],
-    ['Сейчас в рабочем окне', active.filter(a => a.working).length],
-    ['План на день', plan], ['Выдано сегодня', used]]
-    .map(([k, v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join('');
-  renderAccounts(acc);
+  renderLive(acc);
   const s = state.settings;
   for (const el of $('#settingsForm').elements) {
     if (!el.name) continue;
@@ -60,28 +80,69 @@ function render() {
   }
 }
 
+// счётчики и таблица; формы не трогаются, поэтому можно обновлять по таймеру
+function renderLive(acc) {
+  const active = acc.filter(a => a.account.enabled);
+  const plan = active.some(a => !a.account.hourlyLimit) ? '∞' : active.reduce((s, a) => s + a.account.hourlyLimit, 0);
+  const used = active.reduce((s, a) => s + a.used, 0);
+  $('#stats').innerHTML = [['Аккаунтов включено', `${active.length} / ${acc.length}`],
+    ['Сейчас в рабочем окне', active.filter(a => a.working).length],
+    ['Лимит в час', plan], ['Выдано за этот час', used]]
+    .map(([k, v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join('');
+  renderAccounts(acc);
+}
+
+function accountRow({account: a, key, used, intervalSeconds, working}) {
+  const rules = [['WMI ✓', a.rules.allowWmi], ['WMI ✗', a.rules.denyWmi], ['BRAND ✓', a.rules.allowBrand], ['BRAND ✗', a.rules.denyBrand]]
+    .filter(r => r[1].length).map(r => `<div>${r[0]}: ${esc(r[1].join(', '))}</div>`).join('') || '<span class="muted">без ограничений</span>';
+  const status = !a.enabled ? '<span class="pill">выключен</span>' : limitReached(a, used) ? '<span class="pill wait">лимит</span>'
+    : working ? '<span class="pill on">работает</span>' : '<span class="pill wait">вне окна</span>';
+  const pace = intervalSeconds ? `1 код / ~${intervalSeconds >= 60 ? Math.round(intervalSeconds / 60) + ' мин' : intervalSeconds + ' сек'}` : 'без лимита';
+  const hours = a.workFrom === a.workTo ? 'круглосуточно' : `${esc(a.workFrom)}–${esc(a.workTo)}`;
+  return `<tr>
+    <td><input type="checkbox" data-id="${esc(a.id)}" ${selected.has(a.id) ? 'checked' : ''}></td>
+    <td><b>${esc(key)}</b><div class="muted small">${esc(a.login)} · ${esc(a.accountName)}</div></td>
+    <td>${esc(a.proxy) || '—'}</td><td class="small">${rules}</td>
+    <td>${hours}<div class="muted small">дни ${esc(a.workDays.join(''))} · ${pace}</div></td>
+    <td>${used} / ${a.hourlyLimit || '∞'}</td><td>${status}</td>
+    <td><button class="ghost" data-edit="${esc(a.id)}">Изменить</button></td></tr>`;
+}
+
+function groupByLogin(acc) {
+  const groups = new Map();
+  for (const view of acc) {
+    const login = view.account.login;
+    if (!groups.has(login)) groups.set(login, []);
+    groups.get(login).push(view);
+  }
+  return groups;
+}
+
 function renderAccounts(acc) {
-  $('#accounts').innerHTML = acc.map(({account: a, key, used, intervalSeconds, working}) => {
-    const rules = [['WMI ✓', a.rules.allowWmi], ['WMI ✗', a.rules.denyWmi], ['BRAND ✓', a.rules.allowBrand], ['BRAND ✗', a.rules.denyBrand]]
-      .filter(r => r[1].length).map(r => `<div>${r[0]}: ${esc(r[1].join(', '))}</div>`).join('') || '<span class="muted">без ограничений</span>';
-    const status = !a.enabled ? '<span class="pill">выключен</span>' : used >= a.dailyLimit ? '<span class="pill wait">лимит</span>'
-      : working ? '<span class="pill on">работает</span>' : '<span class="pill wait">вне окна</span>';
-    const pace = intervalSeconds ? `1 код / ~${intervalSeconds >= 60 ? Math.round(intervalSeconds / 60) + ' мин' : intervalSeconds + ' сек'}` : '—';
-    return `<tr>
-      <td><input type="checkbox" data-id="${esc(a.id)}" ${selected.has(a.id) ? 'checked' : ''}></td>
-      <td><b>${esc(key)}</b><div class="muted small">${esc(a.login)} · ${esc(a.accountName)}</div></td>
-      <td>${esc(a.proxy) || '—'}</td><td class="small">${rules}</td>
-      <td>${esc(a.workFrom)}–${esc(a.workTo)}<div class="muted small">дни ${esc(a.workDays.join(''))} · ${pace}</div></td>
-      <td>${used} / ${a.dailyLimit}</td><td>${status}</td>
-      <td><button class="ghost" data-edit="${esc(a.id)}">Изменить</button></td></tr>`;
+  $('#accounts').innerHTML = [...groupByLogin(acc)].map(([login, items]) => {
+    const closed = collapsed.has(groupKey(login));
+    const working = items.filter(x => x.account.enabled && x.working && !limitReached(x.account, x.used)).length;
+    const used = items.reduce((s, x) => s + x.used, 0);
+    const head = `<tr class="group" data-toggle="${esc(login)}">
+      <td><input type="checkbox" data-group="${esc(login)}"></td>
+      <td colspan="7"><button type="button" class="toggle" aria-expanded="${!closed}">${closed ? '▶' : '▼'} ${esc(login)}</button>
+        <span class="muted small">аккаунтов: ${items.length} · работают: ${working} · за этот час: ${used}</span></td></tr>`;
+    return head + (closed ? '' : items.map(accountRow).join(''));
   }).join('') || '<tr><td colspan="8" class="muted">Аккаунтов пока нет: добавьте вручную или импортируйте CSV.</td></tr>';
   updateBulk();
 }
 function updateBulk() {
   $('#bulk').hidden = !selected.size;
   $('#selectedCount').textContent = `Выбрано: ${selected.size}`;
-  const total = current()?.accounts.length ?? 0;
-  $('#all').checked = total > 0 && selected.size === total;
+  const acc = current()?.accounts ?? [];
+  $('#all').checked = acc.length > 0 && selected.size === acc.length;
+  const groups = groupByLogin(acc);
+  $$('[data-group]').forEach(box => {
+    const items = groups.get(box.dataset.group) ?? [];
+    const n = items.filter(x => selected.has(x.account.id)).length;
+    box.checked = n > 0 && n === items.length;
+    box.indeterminate = n > 0 && n < items.length;
+  });
 }
 
 const steps = items => items.map((s, i) => `<div class="step"><b>${i + 1}. ${esc(s.title)}</b><small>${esc(s.source)}</small><pre class="code">${esc(s.sql)}</pre></div>`).join('');
@@ -147,38 +208,72 @@ $('#profileForm').onsubmit = guard(async e => {
   if (!profileId) return toast('Сначала создайте конфигурацию кнопкой «+ Новая»', true);
   const f = e.target;
   await api('/profiles/' + profileId, 'PUT', {name: f.elements.namedItem('name').value, pool: f.pool.value.trim(), cacheId: f.cacheId.value.trim(),
-    timezone: f.timezone.value.trim(), respectPause: f.respectPause.checked,
+    respectPause: f.respectPause.checked,
     rules: Object.fromEntries(RULES.map(k => [k, list(f[k].value)]))});
   await load(); toast('Конфигурация сохранена');
 });
 
 function openAccount(view) {
-  const a = view?.account ?? {login: '', accountName: '', password: '', proxy: '', postfix: '', enabled: true, dailyLimit: 30,
+  const a = view?.account ?? {login: '', accountName: '', password: '', proxy: '', postfix: '', enabled: true, hourlyLimit: 3,
     workFrom: '08:00', workTo: '20:00', workDays: [1, 2, 3, 4, 5, 6, 7], rules: {allowWmi: [], denyWmi: [], allowBrand: [], denyBrand: []}};
   editing = a.id ?? null;
   const f = $('#accountForm');
-  for (const k of ['login', 'accountName', 'password', 'proxy', 'postfix', 'dailyLimit', 'workFrom', 'workTo']) f.elements.namedItem(k).value = a[k];
+  for (const k of ['login', 'accountName', 'password', 'proxy', 'postfix', 'hourlyLimit', 'workFrom', 'workTo']) f.elements.namedItem(k).value = a[k];
   f.workDays.value = a.workDays.join(',');
   for (const k of RULES) f[k].value = a.rules[k].join(', ');
   f.enabled.checked = a.enabled;
+  f.elements.namedItem('always').checked = isAlways(a);
+  lockSchedule(isAlways(a));
   $('#accountDialog').showModal();
 }
 $('#addAccount').onclick = () => openAccount();
+function lockSchedule(on) {
+  for (const k of ['hourlyLimit', 'workFrom', 'workTo', 'workDays']) $('#accountForm').elements.namedItem(k).readOnly = on;
+}
+$('#accountForm').elements.namedItem('always').onchange = e => {
+  const on = e.target.checked;
+  const v = on ? ALWAYS : {hourlyLimit: 3, workFrom: '08:00', workTo: '20:00', workDays: ALWAYS.workDays};
+  const f = $('#accountForm');
+  for (const k of ['hourlyLimit', 'workFrom', 'workTo']) f.elements.namedItem(k).value = v[k];
+  f.elements.namedItem('workDays').value = v.workDays.join(',');
+  lockSchedule(on);
+};
 $('#saveAccount').onclick = guard(async () => {
   const f = $('#accountForm');
   if (!f.reportValidity()) return;
   const v = k => f.elements.namedItem(k).value;
   await api(`/profiles/${profileId}/accounts`, 'POST', {id: editing, login: v('login').trim(), accountName: v('accountName').trim(),
     password: v('password'), proxy: v('proxy').trim(), postfix: v('postfix').trim(), enabled: f.enabled.checked,
-    dailyLimit: +v('dailyLimit'), workFrom: v('workFrom'), workTo: v('workTo'), workDays: days(v('workDays')),
+    hourlyLimit: +v('hourlyLimit'), workFrom: v('workFrom'), workTo: v('workTo'), workDays: days(v('workDays')),
     rules: Object.fromEntries(RULES.map(k => [k, list(v(k))]))});
   $('#accountDialog').close(); await load(); toast('Аккаунт сохранён');
 });
 $('#accounts').onclick = e => {
   const id = e.target.dataset.edit;
-  if (id) openAccount(current().accounts.find(a => a.account.id === id));
+  if (id) return openAccount(current().accounts.find(a => a.account.id === id));
+  const row = e.target.closest('[data-toggle]');
+  if (!row || e.target.matches('input')) return;
+  const key = groupKey(row.dataset.toggle);
+  collapsed.has(key) ? collapsed.delete(key) : collapsed.add(key);
+  saveCollapsed();
+  renderAccounts(current().accounts);
 };
+const setAllCollapsed = on => {
+  for (const login of groupByLogin(current()?.accounts ?? []).keys()) on ? collapsed.add(groupKey(login)) : collapsed.delete(groupKey(login));
+  saveCollapsed();
+  renderAccounts(current()?.accounts ?? []);
+};
+$('#expandAll').onclick = () => setAllCollapsed(false);
+$('#collapseAll').onclick = () => setAllCollapsed(true);
 $('#accounts').onchange = e => {
+  const login = e.target.dataset.group;
+  if (login !== undefined) {
+    for (const x of current().accounts) {
+      if (x.account.login !== login) continue;
+      e.target.checked ? selected.add(x.account.id) : selected.delete(x.account.id);
+    }
+    return renderAccounts(current().accounts);
+  }
   const id = e.target.dataset.id;
   if (!id) return;
   e.target.checked ? selected.add(id) : selected.delete(id);
@@ -191,7 +286,7 @@ $('#all').onchange = e => {
 const bulk = async patch => { await api(`/profiles/${profileId}/bulk`, 'POST', {ids: [...selected], ...patch}); await load(); toast('Готово'); };
 $('#bApply').onclick = guard(async () => {
   const patch = {};
-  if ($('#bLimit').value !== '') patch.dailyLimit = +$('#bLimit').value;
+  if ($('#bLimit').value !== '') patch.hourlyLimit = +$('#bLimit').value;
   if ($('#bFrom').value) patch.workFrom = $('#bFrom').value;
   if ($('#bTo').value) patch.workTo = $('#bTo').value;
   if ($('#bDays').value.trim()) patch.workDays = days($('#bDays').value);
@@ -201,7 +296,7 @@ $('#bApply').onclick = guard(async () => {
 $$('[data-bulk]').forEach(b => b.onclick = guard(async () => {
   const kind = b.dataset.bulk;
   if (kind === 'delete' && !confirm(`Удалить аккаунты: ${selected.size}?`)) return;
-  await bulk({enable: {enabled: true}, disable: {enabled: false}, reset: {resetCounters: true}, delete: {delete: true}}[kind]);
+  await bulk({always: ALWAYS, enable: {enabled: true}, disable: {enabled: false}, reset: {resetCounters: true}, delete: {delete: true}}[kind]);
 }));
 
 $('#openCsv').onclick = () => { $('#csvText').value = ''; $('#csvFile').value = ''; $('#csvDialog').showModal(); };
@@ -227,3 +322,13 @@ $('#settingsForm').onsubmit = guard(async e => { e.preventDefault(); await api('
 $('#testDb').onclick = guard(async () => toast((await api('/settings/test-db', 'POST', readSettings().db)).message));
 
 guard(load)();
+setInterval(tick, 1000);
+// раз в 30 секунд обновляем время, счётчики и статусы
+setInterval(async () => {
+  if (!state || document.hidden) return;
+  try {
+    state = await api('/state');
+    syncClock(state.server);
+    renderLive(current()?.accounts ?? []);
+  } catch (e) { /* нет связи: повторим позже */ }
+}, 30000);
