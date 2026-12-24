@@ -22,7 +22,10 @@ public class RunService {
     private final Store store;
     private final DbService db;
 
-    public RunService(Store store, DbService db) {
+    private final ApiCaller api;
+
+    public RunService(Store store, DbService db, ApiCaller api) {
+        this.api = api;
         this.store = store;
         this.db = db;
     }
@@ -126,10 +129,12 @@ public class RunService {
                 Long accountId = accountRow == null ? null : ((Number) accountRow.get("account_id")).longValue();
                 QueryBuilder.Context ctx = new QueryBuilder.Context(vin, brand, catalog, p.cacheId, queueId,
                         p.pool, key, accountId, maxUsage(a), u.useAfter);
+                String url = apiUrl(store.data().settings.api, a, vin);
+                api.register(url, new ApiCaller.Issued(vin, catalog, key, a.proxy));
                 return new Response("ok",
                         "VIN передан аккаунту " + key + " (" + u.used + "/" + ScheduleSupport.limitText(a) + " за этот час"
                                 + (interval > 0 ? ", следующий по графику после " + time(u.useAfter) : "") + ")",
-                        row, key, apiUrl(store.data().settings.api, a, vin), executed,
+                        row, key, url, executed,
                         QueryBuilder.beforeCall(ctx), QueryBuilder.outcomes(ctx, store.data().settings), skipped);
             }
             return new Response("no_account", "Для этого VIN нет подходящего аккаунта", row, null, null,

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VINMAN</title>
-<link rel="stylesheet" href="app.css?v=400.2">
+<link rel="stylesheet" href="app.css?v=400.3">
 </head>
 <body>
 <aside>
@@ -33,13 +33,19 @@
     </div>
     <div id="status" class="notice" hidden></div>
     <div class="card" id="apiCard" hidden>
-      <div class="row between"><h2>Вызов API</h2><button id="copyApi" class="ghost">Копировать</button></div>
+      <div class="row between"><h2>Вызов API</h2><div class="row"><button id="copyApi" class="ghost">Копировать</button><button id="callApi" class="primary">Вызвать API</button></div></div>
       <pre id="apiUrl" class="code wrap"></pre>
+    </div>
+    <div class="card" id="responseCard" hidden>
+      <h2>Ответ API</h2>
+      <div id="responseStatus" class="notice"></div>
+      <b>Лог</b><pre id="responseLog" class="code wrap"></pre>
+      <details id="responseBodyBox"><summary>Тело ответа</summary><pre id="responseBody" class="code wrap"></pre></details>
     </div>
     <div class="card" id="beforeCard" hidden><h2>До вызова API <span class="tag">не выполняется</span></h2><div id="before"></div></div>
     <div class="card" id="outcomeCard" hidden>
       <h2>После ответа API <span class="tag">не выполняется</span></h2>
-      <p class="muted">API считается выполненным. Выберите исход, чтобы увидеть запросы vinner.</p>
+      <p class="muted">Выберите исход, чтобы увидеть запросы vinner. После «Вызвать API» нужный исход открывается сам.</p>
       <div class="tabs" id="tabs"></div><div id="outcome"></div>
       <p class="muted small">parse_list не пишет в vin_log: эта таблица заполняется только online-режимом (cmd=parse).</p>
     </div>
@@ -198,7 +204,7 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=400.2"></script>
-<script src="proxy.js?v=400.2"></script>
+<script src="app.js?v=400.3"></script>
+<script src="proxy.js?v=400.3"></script>
 </body>
 </html>

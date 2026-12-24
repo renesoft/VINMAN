@@ -32,7 +32,10 @@ public class ApiController {
     private final DbService db;
     private final RunService run;
 
-    public ApiController(Store store, DbService db, RunService run) {
+    private final ApiCaller caller;
+
+    public ApiController(Store store, DbService db, RunService run, ApiCaller caller) {
+        this.caller = caller;
         this.store = store;
         this.db = db;
         this.run = run;
@@ -60,6 +63,9 @@ public class ApiController {
         public Boolean enabled;
         public boolean delete;
         public boolean resetCounters;
+    }
+
+    public record Call(String url) {
     }
 
     public static class Csv {
@@ -183,6 +189,12 @@ public class ApiController {
     @PostMapping("/profiles/{id}/next-vin")
     public RunService.Response nextVin(@PathVariable("id") String id) throws SQLException {
         return run.next(id);
+    }
+
+    /** Долгий запрос (до 600 с), поэтому без блокировки store. */
+    @PostMapping("/call-api")
+    public ApiCaller.Result callApi(@RequestBody Call call) {
+        return caller.call(call.url());
     }
 
     private static void validate(Model.Account a) {

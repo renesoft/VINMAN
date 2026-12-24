@@ -155,7 +155,14 @@ function updateBulk() {
 
 const steps = items => items.map((s, i) => `<div class="step"><b>${i + 1}. ${esc(s.title)}</b><small>${esc(s.source)}</small><pre class="code">${esc(s.sql)}</pre></div>`).join('');
 
+let pendingUrl = null, openOutcome = () => {};
+
 function clearResult() {
+  pendingUrl = null;
+  openOutcome = () => {};
+  $('#responseCard').hidden = true;
+  $('#callApi').disabled = false;
+  $('#callApi').textContent = 'Вызвать API';
   $('#vin').textContent = '—';
   $('#vinMeta').textContent = 'Нажмите «Получить VIN»';
   for (const id of ['status', 'apiCard', 'beforeCard', 'outcomeCard', 'executedCard', 'skippedCard']) $('#' + id).hidden = true;
@@ -170,7 +177,7 @@ function showResult(r) {
   st.hidden = false;
   st.textContent = r.message;
   st.className = 'notice' + (r.status === 'ok' ? '' : ' warn');
-  if (r.apiUrl) { $('#apiCard').hidden = false; $('#apiUrl').textContent = r.apiUrl; }
+  if (r.apiUrl) { pendingUrl = r.apiUrl; $('#apiCard').hidden = false; $('#apiUrl').textContent = r.apiUrl; }
   if (r.before.length) { $('#beforeCard').hidden = false; $('#before').innerHTML = steps(r.before); }
   if (r.outcomes.length) {
     $('#outcomeCard').hidden = false;
@@ -182,6 +189,7 @@ function showResult(r) {
     };
     $$('#tabs button').forEach(b => b.onclick = () => open(+b.dataset.i));
     open(0);
+    openOutcome = code => { const i = r.outcomes.findIndex(o => o.code === code); if (i >= 0) open(i); };
   }
   if (r.executed.length) { $('#executedCard').hidden = false; $('#executed').innerHTML = steps(r.executed); }
   if (r.skipped.length) { $('#skippedCard').hidden = false; $('#skipped').innerHTML = r.skipped.map(s => `<li>${esc(s)}</li>`).join(''); }
@@ -201,6 +209,29 @@ $('#next').onclick = guard(async () => {
   finally { btn.disabled = !profileId; }
 });
 $('#copyApi').onclick = guard(async () => { await navigator.clipboard.writeText($('#apiUrl').textContent); toast('Скопировано'); });
+
+$('#callApi').onclick = guard(async () => {
+  const url = pendingUrl, btn = $('#callApi');
+  if (!url) return;
+  btn.disabled = true;
+  btn.textContent = 'Ждём ответ…';
+  let r;
+  try { r = await api('/call-api', 'POST', {url}); }
+  catch (e) {
+    if (pendingUrl === url) { btn.disabled = false; btn.textContent = 'Вызвать API'; }
+    throw e;
+  }
+  r.log.forEach(line => console.log(line));
+  if (pendingUrl !== url) return; // уже получен другой VIN
+  btn.textContent = 'Выполнен';
+  $('#responseCard').hidden = false;
+  $('#responseStatus').textContent = r.message;
+  $('#responseStatus').className = 'notice' + (r.outcome === 'ok' ? '' : ' bad');
+  $('#responseLog').textContent = r.log.join('\n');
+  $('#responseBodyBox').hidden = !r.body;
+  $('#responseBody').textContent = r.body;
+  openOutcome(r.outcome);
+});
 
 $('#newProfile').onclick = guard(async () => {
   const r = await api('/profiles', 'POST', {name: 'Конфигурация ' + (state.profiles.length + 1)});
