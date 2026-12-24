@@ -14,7 +14,9 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.Collectors;
 
 /** Кнопка "Получить VIN": повторяет один шаг vinner parse_list. */
 @Service
@@ -42,6 +44,62 @@ public class RunService {
         synchronized (store) {
             return doNext(store.profile(profileId));
         }
+    }
+
+    public record Sample(String sql, List<Map<String, Object>> rows, String note) {
+    }
+
+    /** Только чтение: до 100 VIN по тем же критериям, что и рабочая выборка. */
+    public Sample sample(String profileId) throws SQLException {
+        Model.Profile p;
+        Model.Db config;
+        String select;
+        String note = "Критерии: конфигурация и аккаунты, свободные сейчас";
+        List<Model.Account> enabled;
+        synchronized (store) {
+            p = store.profile(profileId);
+            config = store.data().settings.db;
+            ZonedDateTime now = ZonedDateTime.now();
+            enabled = p.accounts.stream().filter(a -> a.enabled).toList();
+            List<Model.Rules> rules = enabled.stream()
+                    .filter(a -> {
+                        Model.Usage u = usage(a, now);
+                        return ScheduleSupport.isWorkingTime(a, now) && !ScheduleSupport.limitReached(a, u.used)
+                                && !(a.hourlyLimit > 0 && u.useAfter > now.toEpochSecond());
+                    })
+                    .map(a -> a.rules).toList();
+            if (rules.isEmpty()) {
+                rules = enabled.stream().map(a -> a.rules).toList();
+                note = "Свободных аккаунтов сейчас нет: критерии взяты по всем включённым";
+            }
+            if (rules.isEmpty()) {
+                rules = List.of(new Model.Rules()); // без ограничений по аккаунтам
+                note = "Включённых аккаунтов нет: только правила конфигурации";
+            }
+            select = queueSql(p, rules, 100);
+        }
+        try (Connection c = db.open(config)) {
+            List<Map<String, Object>> rows = db.all(c, select);
+            if (!rows.isEmpty()) {
+                String where = " where cache_id = " + Sql.quote(p.cacheId) + " and vin in (" + String.join(", ",
+                        rows.stream().map(r -> Sql.quote(str(r.get("vin")).trim())).toList()) + ")";
+                Set<String> cached = vins(c, "select vin from vin_cache" + where);
+                Set<String> banned = vins(c, "select vin from vin_ban" + where);
+                for (Map<String, Object> row : rows) {
+                    String vin = str(row.get("vin")).trim();
+                    String brand = str(row.get("brand")).trim();
+                    row.put("в кэше", cached.contains(vin) ? "да" : "нет");
+                    row.put("в бане", banned.contains(vin) ? "да" : "нет");
+                    row.put("подходящих аккаунтов", enabled.stream()
+                            .filter(a -> RuleMatcher.matches(a.rules, vin, brand)).count());
+                }
+            }
+            return new Sample(select, rows, note);
+        }
+    }
+
+    private Set<String> vins(Connection c, String sql) throws SQLException {
+        return db.all(c, sql).stream().map(r -> str(r.get("vin")).trim()).collect(Collectors.toSet());
     }
 
     private Response doNext(Model.Profile p) throws SQLException {
@@ -91,7 +149,7 @@ public class RunService {
             }
             if (cached || banned) {
                 QueryBuilder.Context ctx = new QueryBuilder.Context(vin, brand, catalog, p.cacheId, queueId,
-                        p.pool, "", null, 0, 0);
+                        p.pool, "", null, 0, 0, p.jsonFormat);
                 return new Response("skipped",
                         cached ? "VIN уже есть в vin_cache: API не вызывается, VIN удаляется из очереди"
                                 : "VIN в vin_ban: API не вызывается, VIN удаляется из очереди",
@@ -128,10 +186,10 @@ public class RunService {
 
                 Long accountId = accountRow == null ? null : ((Number) accountRow.get("account_id")).longValue();
                 QueryBuilder.Context ctx = new QueryBuilder.Context(vin, brand, catalog, p.cacheId, queueId,
-                        p.pool, key, accountId, maxUsage(a), u.useAfter);
+                        p.pool, key, accountId, maxUsage(a), u.useAfter, p.jsonFormat);
                 String url = apiUrl(store.data().settings.api, a, vin);
                 api.register(url, new ApiCaller.Issued(vin, catalog, key, a.proxy, brand, p.cacheId, p.pool,
-                        queueId, maxUsage(a), u.useAfter, DbService.identity(store.data().settings.db)));
+                        queueId, maxUsage(a), u.useAfter, DbService.identity(store.data().settings.db), p.jsonFormat));
                 return new Response("ok",
                         "VIN передан аккаунту " + key + " (" + u.used + "/" + ScheduleSupport.limitText(a) + " за этот час"
                                 + (interval > 0 ? ", следующий по графику после " + time(u.useAfter) : "") + ")",

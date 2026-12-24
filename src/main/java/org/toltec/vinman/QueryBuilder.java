@@ -22,7 +22,7 @@ public final class QueryBuilder {
     }
 
     public record Context(String vin, String brand, String catalog, String cacheId, long queueId,
-                          String pool, String account, Long accountId, int limit, long useAfter) {
+                          String pool, String account, Long accountId, int limit, long useAfter, String format) {
     }
 
     private static final String RESULT_PLACEHOLDER = "<РЕЗУЛЬТАТ_API>";
@@ -55,7 +55,7 @@ public final class QueryBuilder {
                 List.of(logResult(c, 0, ""),
                         new Step("Записать результат по VIN", "Cache::put",
                                 "INSERT INTO vin_cache(cache_id, vin, data, format, source)\nVALUES (" + q(c.cacheId()) + ", "
-                                        + q(c.vin()) + ", " + q(RESULT_PLACEHOLDER) + ", " + q(DbWriter.FORMAT) + ", " + q(c.account() + "@" + c.pool()) + ");"),
+                                        + q(c.vin()) + ", " + q(RESULT_PLACEHOLDER) + ", " + q(c.format()) + ", " + q(c.account() + "@" + c.pool()) + ");"),
                         removeFromQueue(c),
                         counter(c, "success", "AccountPool::markSuccess")),
                 log(c, "INFO", "@@@@@ " + tag + " success")));

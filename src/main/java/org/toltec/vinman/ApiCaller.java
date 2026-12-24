@@ -36,7 +36,7 @@ public class ApiCaller {
 
     /** Данные выданного вызова, нужные для лога и текста ошибок. */
     public record Issued(String vin, String catalog, String account, String proxy, String brand, String cacheId,
-                         String pool, long queueId, int maxUsage, long useAfter, String database) {
+                         String pool, long queueId, int maxUsage, long useAfter, String database, String format) {
     }
 
     /** outcome - код вкладки исхода: ok, 404, 401, 402, 403, 406, err. status = 0, если ответа нет. */

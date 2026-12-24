@@ -12,6 +12,8 @@ public final class Model {
     private Model() {
     }
 
+    public static final String DEFAULT_FORMAT = "json-2026-01";
+
     public static class Data {
         public Settings settings = new Settings();
         public List<Profile> profiles = new ArrayList<>();
@@ -61,6 +63,8 @@ public final class Model {
         public String pool = "VAG";
         /** cache_id таблиц vin_queue / vin_cache / vin_ban */
         public String cacheId = "etka_xml";
+        /** Идентификатор формата JSON: пишется в vin_cache.format */
+        public String jsonFormat = DEFAULT_FORMAT;
         public boolean respectPause = false;
         public Rules rules = new Rules();
         public List<Account> accounts = new ArrayList<>();

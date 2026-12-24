@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VINMAN</title>
-<link rel="stylesheet" href="app.css?v=401.4">
+<link rel="stylesheet" href="app.css?v=401.5">
 </head>
 <body>
 <aside>
@@ -67,7 +67,13 @@
     </div>
     <div class="card hero">
       <div><div class="eyebrow">Текущий VIN</div><div id="vin" class="vin">—</div><div id="vinMeta" class="muted">Нажмите «Получить VIN»</div></div>
-      <button id="next" class="primary big">Получить VIN</button>
+      <div class="row"><button id="testSelect" class="ghost big">Тестировать выборку VIN</button><button id="next" class="primary big">Получить VIN</button></div>
+    </div>
+    <div class="card" id="sampleCard" hidden>
+      <div class="row between"><h2>Тестовая выборка VIN</h2><button id="sampleClose" class="ghost">Скрыть</button></div>
+      <p class="muted" id="sampleInfo"></p>
+      <b>SQL-запрос</b><pre class="code wrap" id="sampleSql"></pre>
+      <div class="scroll"><table><thead id="sampleHead"></thead><tbody id="sampleRows"></tbody></table></div>
     </div>
     <div id="status" class="notice" hidden></div>
     <div class="card" id="apiCard" hidden>
@@ -100,11 +106,12 @@
   <section id="page-profiles" hidden>
     <div class="card">
       <div class="row between"><h2>Конфигурация</h2>
-        <div class="row"><button id="newProfile" class="ghost">+ Новая</button><button id="deleteProfile" class="danger">Удалить</button></div></div>
+        <div class="row"><button id="newProfile" class="ghost">+ Новая</button><button id="cloneProfile" class="ghost">Клонировать</button><button id="deleteProfile" class="danger">Удалить</button></div></div>
       <form id="profileForm" class="grid">
         <label>Название<input name="name" required></label>
         <label>Pool<input name="pool" list="pools" required></label>
         <label>cache_id<input name="cacheId" required></label>
+        <label>Идентификатор JSON<input name="jsonFormat" placeholder="json-2026-01" required></label>
         <label>Разрешённые WMI<input name="allowWmi" placeholder="WVW, WAU, TM?"></label>
         <label>Запрещённые WMI<input name="denyWmi" placeholder="LFV, LSV"></label>
         <label>Разрешённые BRAND<input name="allowBrand" placeholder="vw, audi"></label>
@@ -248,8 +255,8 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=401.4"></script>
-<script src="proxy.js?v=401.4"></script>
-<script src="batch.js?v=401.4"></script>
+<script src="app.js?v=401.5"></script>
+<script src="proxy.js?v=401.5"></script>
+<script src="batch.js?v=401.5"></script>
 </body>
 </html>

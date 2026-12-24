@@ -1,5 +1,6 @@
 package org.toltec.vinman;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -112,6 +113,7 @@ public class ApiController {
     public Map<String, String> createProfile(@RequestBody Model.Profile profile) {
         synchronized (store) {
             profile.id = Store.newId();
+            profile.jsonFormat = format(profile.jsonFormat);
             profile.accounts = new ArrayList<>();
             store.data().profiles.add(profile);
             store.save();
@@ -127,10 +129,35 @@ public class ApiController {
             p.name = in.name;
             p.pool = in.pool;
             p.cacheId = in.cacheId;
+            p.jsonFormat = format(in.jsonFormat);
             p.respectPause = in.respectPause;
             p.rules = in.rules;
             store.save();
         }
+    }
+
+    private static String format(String s) {
+        return s == null || s.isBlank() ? Model.DEFAULT_FORMAT : s.trim();
+    }
+
+    /** Копия конфигурации со всеми аккаунтами; у копии свои id и пустые счётчики. */
+    @PostMapping("/profiles/{id}/clone")
+    public Map<String, String> cloneProfile(@PathVariable("id") String id) throws java.io.IOException {
+        synchronized (store) {
+            ObjectMapper mapper = new ObjectMapper();
+            Model.Profile copy = mapper.readValue(mapper.writeValueAsBytes(store.profile(id)), Model.Profile.class);
+            copy.id = Store.newId();
+            copy.name = copy.name + " (копия)";
+            copy.accounts.forEach(a -> a.id = Store.newId());
+            store.data().profiles.add(copy);
+            store.save();
+            return Map.of("id", copy.id);
+        }
+    }
+
+    @PostMapping("/profiles/{id}/sample")
+    public RunService.Sample sample(@PathVariable("id") String id) throws SQLException {
+        return run.sample(id);
     }
 
     @DeleteMapping("/profiles/{id}")

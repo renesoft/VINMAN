@@ -444,7 +444,7 @@ public class BatchService {
             dirty = true;
             if (acc.a.hourlyLimit > 0) acc.readyAt = useAfter * 1000;
             ApiCaller.Issued info = new ApiCaller.Issued(v.vin(), v.catalog(), acc.key, acc.a.proxy, v.brand(),
-                    profile.cacheId, profile.pool, v.queueId(), RunService.maxUsage(acc.a), useAfter, database);
+                    profile.cacheId, profile.pool, v.queueId(), RunService.maxUsage(acc.a), useAfter, database, profile.jsonFormat);
             Job job = new Job(acc, v, info, System.nanoTime());
             free.poll();
             acc.busy = true;
@@ -698,7 +698,7 @@ public class BatchService {
             skipped++;
             if (!opt.writeDb) return;
             ApiCaller.Issued info = new ApiCaller.Issued(v.vin(), v.catalog(), "-", "", v.brand(), profile.cacheId,
-                    profile.pool, v.queueId(), 0, 0, database);
+                    profile.pool, v.queueId(), 0, 0, database, profile.jsonFormat);
             writing.incrementAndGet();
             writers.execute(() -> {
                 try {

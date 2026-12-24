@@ -29,8 +29,6 @@ import java.util.concurrent.ConcurrentLinkedDeque;
 @Service
 public class DbWriter {
     private static final Logger log = LoggerFactory.getLogger(DbWriter.class);
-    static final String FORMAT = "json-2026-01";
-
     private enum Kind { ACCOUNT, UPDATE, DELETE, PARSE_LOG, INSERT_IF_ABSENT }
 
     /** Значение, которое станет известно во время выполнения. */
@@ -147,7 +145,7 @@ public class DbWriter {
             case "ok" -> {
                 ops.add(new Op(Kind.INSERT_IF_ABSENT, "Записать результат по VIN (если его ещё нет)", "Cache::put",
                         "vin_cache", "INSERT INTO vin_cache(cache_id, vin, data, format, source) VALUES (?, ?, ?, ?, ?)",
-                        List.of(i.cacheId(), i.vin(), body, FORMAT, source),
+                        List.of(i.cacheId(), i.vin(), body, i.format(), source),
                         "cache_id = ? AND vin = ?", List.of(i.cacheId(), i.vin())));
                 ops.add(queue(i, Kind.DELETE, "Удалить VIN из очереди", "VinQueue::remove", ""));
                 ops.add(counter("success", "AccountPool::markSuccess"));
@@ -346,7 +344,7 @@ public class DbWriter {
         if (f.outcome().equals("ok")) {
             sql.append("; INSERT INTO vin_cache(cache_id, vin, data, format, source) SELECT ?, ?, ?, ?, ? "
                     + "WHERE NOT EXISTS (SELECT 1 FROM vin_cache WHERE cache_id = ? AND vin = ?)");
-            args.addAll(List.of(i.cacheId(), i.vin(), f.body(), FORMAT, source, i.cacheId(), i.vin()));
+            args.addAll(List.of(i.cacheId(), i.vin(), f.body(), i.format(), source, i.cacheId(), i.vin()));
         } else if (f.outcome().equals("404")) {
             sql.append("; INSERT INTO vin_ban(catalog, brand, vin, cache_id, source) SELECT ?, ?, ?, ?, ? "
                     + "WHERE NOT EXISTS (SELECT 1 FROM vin_ban WHERE cache_id = ? AND vin = ?)");

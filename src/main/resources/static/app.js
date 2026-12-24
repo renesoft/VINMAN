@@ -71,11 +71,13 @@ function render() {
   const view = current(), p = view?.profile, f = $('#profileForm');
   f.reset();
   if (p) {
-    for (const k of ['name', 'pool', 'cacheId']) f[k].value = p[k];
+    for (const k of ['name', 'pool', 'cacheId', 'jsonFormat']) f[k].value = p[k];
     for (const k of RULES) f[k].value = p.rules[k].join(', ');
   }
   $('#accountsCard').hidden = !p;
   $('#deleteProfile').hidden = !p;
+  $('#cloneProfile').hidden = !p;
+  $('#testSelect').disabled = !p;
   $('#next').disabled = !p || batchActive;
   const acc = view?.accounts ?? [];
   selected = new Set([...selected].filter(id => acc.some(a => a.account.id === id)));
@@ -203,7 +205,7 @@ $$('nav button').forEach(b => b.onclick = () => {
   for (const p of ['run', 'profiles', 'settings', 'proxy']) $('#page-' + p).hidden = p !== b.dataset.page;
   $('#title').textContent = b.textContent;
 });
-$('#profileSelect').onchange = e => { profileId = e.target.value; selected.clear(); clearResult(); render(); };
+$('#profileSelect').onchange = e => { profileId = e.target.value; selected.clear(); clearResult(); $('#sampleCard').hidden = true; render(); };
 
 $('#next').onclick = guard(async () => {
   const btn = $('#next');
@@ -269,6 +271,28 @@ $('#applyDb').onclick = guard(async () => {
   }
 });
 
+$('#cloneProfile').onclick = guard(async () => {
+  const r = await api(`/profiles/${profileId}/clone`, 'POST');
+  profileId = r.id; selected.clear(); clearResult(); $('#sampleCard').hidden = true; await load();
+  toast('Конфигурация склонирована');
+});
+
+$('#testSelect').onclick = guard(async () => {
+  const btn = $('#testSelect'), id = profileId;
+  btn.disabled = true;
+  try {
+    const r = await api(`/profiles/${id}/sample`, 'POST');
+    if (id !== profileId) return;
+    const cols = r.rows.length ? Object.keys(r.rows[0]) : [];
+    $('#sampleCard').hidden = false;
+    $('#sampleInfo').textContent = `Найдено: ${r.rows.length} из 100. ${r.note}. Порядок внутри приоритета случайный. База не меняется.`;
+    $('#sampleSql').textContent = r.sql;
+    $('#sampleHead').innerHTML = `<tr><th>#</th>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr>`;
+    $('#sampleRows').innerHTML = r.rows.map((row, i) => `<tr><td>${i + 1}</td>${cols.map(c => `<td>${esc(row[c] ?? '—')}</td>`).join('')}</tr>`).join('');
+  } finally { btn.disabled = !profileId; }
+});
+$('#sampleClose').onclick = () => { $('#sampleCard').hidden = true; };
+
 $('#newProfile').onclick = guard(async () => {
   const r = await api('/profiles', 'POST', {name: 'Конфигурация ' + (state.profiles.length + 1)});
   profileId = r.id; selected.clear(); clearResult(); await load();
@@ -282,7 +306,7 @@ $('#profileForm').onsubmit = guard(async e => {
   e.preventDefault();
   if (!profileId) return toast('Сначала создайте конфигурацию кнопкой «+ Новая»', true);
   const f = e.target;
-  await api('/profiles/' + profileId, 'PUT', {name: f.elements.namedItem('name').value, pool: f.pool.value.trim(), cacheId: f.cacheId.value.trim(),
+  await api('/profiles/' + profileId, 'PUT', {name: f.elements.namedItem('name').value, pool: f.pool.value.trim(), cacheId: f.cacheId.value.trim(), jsonFormat: f.jsonFormat.value.trim(),
     rules: Object.fromEntries(RULES.map(k => [k, list(f[k].value)]))});
   await load(); toast('Конфигурация сохранена');
 });
