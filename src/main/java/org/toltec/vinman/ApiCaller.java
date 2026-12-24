@@ -54,6 +54,11 @@ public class ApiCaller {
             .version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(CONNECT_TIMEOUT)
+            .executor(java.util.concurrent.Executors.newFixedThreadPool(32, task -> {
+                Thread t = new Thread(task, "vin-http");
+                t.setDaemon(true);
+                return t;
+            }))
             .build();
 
     /** Вызвать можно только ссылку, выданную кнопкой "Получить VIN", и только один раз. */
@@ -87,36 +92,72 @@ public class ApiCaller {
                 plan.id(), plan.steps());
     }
 
-    private Result execute(String url, Issued info, List<String> lines, List<ParseLogDump.Item> items) {
-        add(lines, info, "INFO", url.replaceAll("([?&]password=)[^&]*", "$1***"));
+    /** Ответ пакетного вызова. apiDown - до API не достучались, запрос не выполнялся. */
+    record Done(Result result, String dump, boolean apiDown) {
+    }
 
-        HttpResponse<String> response;
-        CompletableFuture<HttpResponse<String>> future = null;
+    /** Неблокирующий вызов: тысячи запросов не занимают тысячи потоков. */
+    CompletableFuture<Done> callAsync(String url, Issued info) {
+        List<String> lines = new ArrayList<>();
+        List<ParseLogDump.Item> items = new ArrayList<>();
+        CompletableFuture<HttpResponse<String>> future = send(url, info, lines);
+        return future.copy().orTimeout(TOTAL_TIMEOUT_SECONDS, TimeUnit.SECONDS).handle((response, error) -> {
+            Result r;
+            boolean apiDown = false;
+            if (error == null) {
+                r = read(response, info, lines, items);
+            } else {
+                Throwable cause = error;
+                while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+                    cause = cause.getCause();
+                }
+                if (cause instanceof TimeoutException) future.cancel(true);
+                apiDown = cause instanceof ConnectException || cause instanceof HttpConnectTimeoutException;
+                r = broken(url, info, lines, cause);
+            }
+            if (!"ok".equals(r.outcome())) items.add(ParseLogDump.Item.of("ERROR", r.message()));
+            return new Done(r, ParseLogDump.encode(items), apiDown);
+        });
+    }
+
+    private CompletableFuture<HttpResponse<String>> send(String url, Issued info, List<String> lines) {
+        add(lines, info, "INFO", url.replaceAll("([?&]password=)[^&]*", "$1***"));
+        return client.sendAsync(HttpRequest.newBuilder(URI.create(url)).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+    }
+
+    private Result execute(String url, Issued info, List<String> lines, List<ParseLogDump.Item> items) {
+        CompletableFuture<HttpResponse<String>> future = send(url, info, lines);
         try {
-            future = client.sendAsync(HttpRequest.newBuilder(URI.create(url)).GET().build(),
-                    HttpResponse.BodyHandlers.ofString());
-            response = future.get(TOTAL_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            return read(future.get(TOTAL_TIMEOUT_SECONDS, TimeUnit.SECONDS), info, lines, items);
         } catch (TimeoutException e) {
             future.cancel(true);
-            return fail(lines, info, "err", "Connection timout " + info.proxy(), 0, "", e);
+            return broken(url, info, lines, e);
         } catch (ExecutionException e) {
-            Throwable cause = e.getCause();
-            String message;
-            if (cause instanceof HttpConnectTimeoutException || cause instanceof HttpTimeoutException) {
-                message = "Connection timout " + info.proxy();
-            } else if (cause instanceof ConnectException) {
-                message = "Failed to connect to API " + URI.create(url).getAuthority();
-            } else if (cause instanceof IOException) {
-                message = "Ошибка соединения с API: " + cause;
-            } else {
-                message = String.valueOf(cause);
-            }
-            return fail(lines, info, "err", message, 0, "", cause);
+            return broken(url, info, lines, e.getCause());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return fail(lines, info, "err", "Вызов прерван", 0, "", e);
         }
+    }
 
+    /** Ответа нет. */
+    private static Result broken(String url, Issued info, List<String> lines, Throwable cause) {
+        String message;
+        if (cause instanceof TimeoutException || cause instanceof HttpTimeoutException) {
+            message = "Connection timout " + info.proxy();
+        } else if (cause instanceof ConnectException) {
+            message = "Failed to connect to API " + URI.create(url).getAuthority();
+        } else if (cause instanceof IOException) {
+            message = "Ошибка соединения с API: " + cause;
+        } else {
+            message = String.valueOf(cause);
+        }
+        return fail(lines, info, "err", message, 0, "", cause);
+    }
+
+    private static Result read(HttpResponse<String> response, Issued info, List<String> lines,
+                               List<ParseLogDump.Item> items) {
         for (int step = 0; ; step++) {
             List<String> values = response.headers().allValues("X-Message-Step-" + step);
             if (values.isEmpty()) break;

@@ -8,7 +8,9 @@ import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
@@ -56,6 +58,25 @@ public class DbService {
                 row.put(md.getColumnLabel(i), v instanceof Number || v == null ? v : v.toString());
             }
             return row;
+        } finally {
+            c.rollback();
+        }
+    }
+
+    /** Все строки результата. */
+    public List<Map<String, Object>> all(Connection c, String sql) throws SQLException {
+        try (Statement s = c.createStatement(); ResultSet rs = s.executeQuery(sql)) {
+            ResultSetMetaData md = rs.getMetaData();
+            List<Map<String, Object>> rows = new ArrayList<>();
+            while (rs.next()) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                for (int i = 1; i <= md.getColumnCount(); i++) {
+                    Object v = rs.getObject(i);
+                    row.put(md.getColumnLabel(i), v instanceof Number || v == null ? v : v.toString());
+                }
+                rows.add(row);
+            }
+            return rows;
         } finally {
             c.rollback();
         }

@@ -6,6 +6,7 @@ const days = s => list(s).map(Number).filter(d => d >= 1 && d <= 7);
 const RULES = ['allowWmi', 'denyWmi', 'allowBrand', 'denyBrand'];
 let state, profileId = null, editing = null, selected = new Set();
 let clockDelta = 0, clockOffset = 0;
+let batchActive = false;
 const ALWAYS = {hourlyLimit: 0, workFrom: '00:00', workTo: '00:00', workDays: [1, 2, 3, 4, 5, 6, 7]};
 const isAlways = a => !a.hourlyLimit && a.workFrom === a.workTo && new Set(a.workDays).size === 7;
 const limitReached = (a, used) => a.hourlyLimit > 0 && used >= a.hourlyLimit;
@@ -76,7 +77,7 @@ function render() {
   }
   $('#accountsCard').hidden = !p;
   $('#deleteProfile').hidden = !p;
-  $('#next').disabled = !p;
+  $('#next').disabled = !p || batchActive;
   const acc = view?.accounts ?? [];
   selected = new Set([...selected].filter(id => acc.some(a => a.account.id === id)));
   renderLive(acc);
@@ -209,7 +210,7 @@ $('#next').onclick = guard(async () => {
   const btn = $('#next');
   btn.disabled = true;
   try { showResult(await api(`/profiles/${profileId}/next-vin`, 'POST')); await load(); }
-  finally { btn.disabled = !profileId; }
+  finally { btn.disabled = !profileId || batchActive; }
 });
 $('#copyApi').onclick = guard(async () => { await navigator.clipboard.writeText($('#apiUrl').textContent); toast('Скопировано'); });
 

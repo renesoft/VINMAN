@@ -1,0 +1,640 @@
+package org.toltec.vinman;
+
+import jakarta.annotation.PreDestroy;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.LocalDateTime;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Пакетная обработка в один или много потоков.
+ * <p>
+ * Устройство (чтобы не захлебнуться на тысячах аккаунтов):
+ * - всем состоянием владеет один поток-диспетчер, остальные присылают ему события;
+ * - "поток" - это место для одного одновременного запроса к API; запросы асинхронные;
+ * - в базу пишут не больше WRITERS соединений; если запись отстаёт, отправка притормаживает;
+ * - у аккаунта не бывает двух запросов одновременно.
+ */
+@Service
+public class BatchService {
+    private static final Logger log = LoggerFactory.getLogger(BatchService.class);
+    private static final int WRITERS = 8;
+    private static final int MAX_WRITE_BACKLOG = 200;
+    private static final int MAX_ACCOUNT_ERRORS = 6;       // как parse_list в vinner
+    private static final int API_DOWN_LIMIT = 5;
+    private static final int DB_FAIL_LIMIT = 3;
+    private static final int EVENT_LINES = 100;
+
+    public static class Options {
+        /** Одновременных запросов; 0 - по числу аккаунтов. */
+        public int threads = 1;
+        /** Принудительная пауза потока после ответа, сек. */
+        public double delaySeconds;
+        /** Пауза между соседними отправками, мс (плавный разгон). */
+        public int rampMillis = 50;
+        /** Брать следующие пачки, пока в очереди есть VIN. */
+        public boolean continuous;
+        public boolean writeDb = true;
+    }
+
+    public record Status(String state, String message, String profileId, int threads, int accounts, int accountsOff,
+                         int queued, int inFlight, int writing, int unwritten, long sent, long ok, long notFound,
+                         long denied, long errors, long skipped, long written, List<String> events) {
+        static Status idle() {
+            return new Status("idle", "", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, List.of());
+        }
+    }
+
+    private final Store store;
+    private final DbService db;
+    private final RunService run;
+    private final ApiCaller api;
+    private final DbWriter writer;
+    private volatile Run current;
+
+    public BatchService(Store store, DbService db, RunService run, ApiCaller api, DbWriter writer) {
+        this.store = store;
+        this.db = db;
+        this.run = run;
+        this.api = api;
+        this.writer = writer;
+    }
+
+    public boolean active() {
+        Run r = current;
+        return r != null && r.thread.isAlive();
+    }
+
+    public Status status() {
+        Run r = current;
+        return r == null ? Status.idle() : r.status;
+    }
+
+    public synchronized Status start(String profileId, Options options) throws SQLException {
+        if (active()) throw new IllegalArgumentException("Обработка уже запущена");
+        if (options.threads < 0 || !(options.delaySeconds >= 0 && options.delaySeconds <= 86400)
+                || options.rampMillis < 0 || options.rampMillis > 60000) {
+            throw new IllegalArgumentException("Проверьте число потоков и задержки");
+        }
+        Run r = new Run(profileId, options);
+        r.publish();
+        current = r;
+        r.thread.start();
+        return r.status;
+    }
+
+    public synchronized Status control(String action) {
+        Run r = current;
+        if (r == null || !r.thread.isAlive()) throw new IllegalArgumentException("Обработка не запущена");
+        switch (action) {
+            case "pause" -> r.paused = true;
+            case "resume" -> r.events.add(r::resume);
+            case "abort" -> r.abort = true;
+            default -> throw new IllegalArgumentException("Неизвестная команда");
+        }
+        r.events.add(() -> { }); // разбудить диспетчер
+        return r.status;
+    }
+
+    @PreDestroy
+    void shutdown() {
+        Run r = current;
+        if (r == null || !r.thread.isAlive()) return;
+        r.abort = true;
+        try {
+            r.thread.join(15_000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        store.save();
+    }
+
+    private static final class Acc {
+        Model.Account a;
+        String key;
+        String ruleKey;
+        long readyAt; // мс
+        int errors;
+        boolean off;
+    }
+
+    private record Vin(long queueId, String vin, String brand, String catalog) {
+    }
+
+    private record Job(Acc acc, Vin vin, ApiCaller.Issued info) {
+    }
+
+    private record Unwritten(String vin, DbWriter.Plan plan) {
+    }
+
+    /** Один запуск. Поля без volatile меняет только поток диспетчера. */
+    private final class Run {
+        final Thread thread = new Thread(this::loop, "vin-dispatch");
+        final BlockingQueue<Runnable> events = new LinkedBlockingQueue<>();
+        final ExecutorService writers = Executors.newFixedThreadPool(WRITERS, task -> {
+            Thread t = new Thread(task, "vin-db");
+            t.setDaemon(true);
+            return t;
+        });
+        final AtomicInteger writing = new AtomicInteger();
+        volatile boolean paused;
+        volatile boolean abort;
+        volatile Status status;
+
+        final Options opt;
+        final Model.Profile profile;
+        final Model.Settings settings;
+        final String database;
+        final int threads;
+        final ArrayDeque<Acc> idle = new ArrayDeque<>();
+        final List<Acc> accounts = new ArrayList<>();
+        /** Свободные потоки: значение - когда поток можно использовать, мс. */
+        final PriorityQueue<Long> free = new PriorityQueue<>();
+        final ArrayDeque<Vin> queue = new ArrayDeque<>();
+        /** VIN, взятые в работу и ещё не записанные: повторно из базы не берутся. */
+        final Set<String> held = new HashSet<>();
+        final Map<String, Boolean> matchCache = new HashMap<>();
+        final List<Unwritten> unwritten = new ArrayList<>();
+        final ArrayDeque<String> lines = new ArrayDeque<>();
+        String message = "Запуск";
+        int inFlight;
+        int apiDown;
+        int dbFails;
+        long sent, ok, notFound, denied, errors, skipped, written;
+        long nextSend, lastSelect, lastSave;
+        boolean loaded;
+        boolean exhausted;
+        boolean dirty;
+        boolean done;
+
+        Run(String profileId, Options opt) {
+            this.opt = opt;
+            if (!opt.writeDb) opt.continuous = false; // без записи те же VIN выбирались бы снова
+            long now = System.currentTimeMillis();
+            synchronized (store) {
+                profile = store.profile(profileId);
+                settings = store.data().settings;
+                database = DbService.identity(settings.db);
+                Set<String> keys = new HashSet<>();
+                List<Model.Account> list = new ArrayList<>(profile.accounts);
+                java.util.Collections.shuffle(list);
+                list.sort(java.util.Comparator.comparingLong(
+                        a -> run.usage(a, ZonedDateTime.now()).lastUsed));
+                for (Model.Account a : list) {
+                    String key = run.accountKey(a);
+                    if (!a.enabled || !keys.add(key)) continue;
+                    Acc acc = new Acc();
+                    acc.a = a;
+                    acc.key = key;
+                    Model.Rules r = a.rules;
+                    acc.ruleKey = r.allowWmi + "|" + r.denyWmi + "|" + r.allowBrand + "|" + r.denyBrand;
+                    Model.Usage u = run.usage(a, ZonedDateTime.now());
+                    if (profile.respectPause && a.hourlyLimit > 0) acc.readyAt = u.useAfter * 1000;
+                    accounts.add(acc);
+                }
+            }
+            if (accounts.isEmpty()) throw new IllegalArgumentException("Нет включённых аккаунтов");
+            idle.addAll(accounts);
+            threads = opt.threads == 0 ? accounts.size() : Math.min(opt.threads, accounts.size());
+            for (int i = 0; i < threads; i++) free.add(now);
+        }
+
+        // ---- диспетчер ----
+
+        void loop() {
+            event("Старт: потоков " + threads + ", аккаунтов " + accounts.size()
+                    + (opt.writeDb ? "" : ", БЕЗ записи в базу"));
+            try {
+                while (!done) {
+                    try {
+                        step();
+                    } catch (RuntimeException e) {
+                        log.error("Ошибка диспетчера", e);
+                        pause("Внутренняя ошибка: " + e);
+                    }
+                    publish();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                writers.shutdown();
+                save(true);
+                publish();
+            }
+        }
+
+        private void step() throws InterruptedException {
+            long wait = 200;
+            long now = System.currentTimeMillis();
+            if (!paused && !abort && nextSend > now) wait = Math.max(1, Math.min(wait, nextSend - now));
+            Runnable event = events.poll(wait, TimeUnit.MILLISECONDS);
+            while (event != null) {
+                event.run();
+                event = events.poll();
+            }
+            save(false);
+            boolean quiet = inFlight == 0 && writing.get() == 0;
+            if (abort) {
+                message = "Завершаем: ждём ответы на отправленные запросы (" + inFlight + ")";
+                if (quiet) finish("Обработка завершена пользователем"
+                        + (unwritten.isEmpty() ? "" : ", не записано результатов: " + unwritten.size()));
+                return;
+            }
+            if (paused) return;
+
+            // не чаще раза в 5 секунд, чтобы ожидание не превращалось в поток запросов к базе
+            if (System.currentTimeMillis() - lastSelect > 5000
+                    && (!loaded || opt.continuous && queue.size() < threads)) {
+                select();
+                if (paused || done) return;
+            }
+            dispatch();
+
+            quiet = inFlight == 0 && writing.get() == 0;
+            if (quiet && loaded && accounts.stream().allMatch(a -> a.off)) {
+                finish("Все аккаунты отключены из-за ошибок подряд");
+            } else if (quiet && loaded && queue.isEmpty() && (!opt.continuous || exhausted)) {
+                if (unwritten.isEmpty()) finish("Готово: подходящие VIN обработаны");
+                else pause("Остались незаписанные результаты: «Продолжить» повторит запись, «Завершить» отбросит их");
+            }
+        }
+
+        private void finish(String text) {
+            done = true;
+            message = text;
+            event(text);
+        }
+
+        private void pause(String reason) {
+            paused = true;
+            message = reason;
+            event("Пауза: " + reason);
+        }
+
+        void resume() {
+            paused = false;
+            apiDown = 0;
+            dbFails = 0;
+            exhausted = false;
+            event("Продолжаем");
+            List<Unwritten> again = new ArrayList<>(unwritten);
+            unwritten.clear();
+            for (Unwritten u : again) {
+                writing.incrementAndGet();
+                writers.execute(() -> {
+                    Unwritten failed = write(u.vin(), u.plan());
+                    events.add(() -> {
+                        saved(u.vin(), failed);
+                        writing.decrementAndGet();
+                    });
+                });
+            }
+        }
+
+        private void dispatch() {
+            long now = System.currentTimeMillis();
+            ZonedDateTime time = ZonedDateTime.now();
+            Set<String> noVin = new HashSet<>();
+            int look = idle.size();
+            while (look > 0 && !queue.isEmpty() && !paused && !abort && writing.get() < MAX_WRITE_BACKLOG
+                    && !free.isEmpty() && free.peek() <= now && nextSend <= now) {
+                look--;
+                Acc acc = idle.poll();
+                if (acc == null) return;
+                if (acc.off) continue;
+                if (acc.readyAt > now || noVin.contains(acc.ruleKey)) {
+                    idle.add(acc);
+                    continue;
+                }
+                boolean available;
+                synchronized (store) {
+                    available = ScheduleSupport.isWorkingTime(acc.a, time)
+                            && !ScheduleSupport.limitReached(acc.a, run.usage(acc.a, time).used);
+                }
+                if (!available) {
+                    acc.readyAt = now + 5000; // проверим позже, не перебирая на каждом круге
+                    idle.add(acc);
+                    continue;
+                }
+                Vin vin = take(acc);
+                if (vin == null) {
+                    noVin.add(acc.ruleKey);
+                    idle.add(acc);
+                    continue;
+                }
+                send(acc, vin, time);
+                if (opt.rampMillis > 0) nextSend = now + opt.rampMillis;
+            }
+            if (!queue.isEmpty() && inFlight == 0) message = "Ожидание свободных аккаунтов или задержки";
+            else message = "Работает";
+        }
+
+        private boolean matches(Acc acc, Vin v) {
+            String wmi = v.vin().substring(0, Math.min(3, v.vin().length()));
+            return matchCache.computeIfAbsent(acc.ruleKey + "|" + wmi + "|" + v.brand(),
+                    k -> RuleMatcher.matches(acc.a.rules, v.vin(), v.brand()));
+        }
+
+        private Vin take(Acc acc) {
+            for (Iterator<Vin> i = queue.iterator(); i.hasNext(); ) {
+                Vin v = i.next();
+                if (matches(acc, v)) {
+                    i.remove();
+                    return v;
+                }
+            }
+            return null;
+        }
+
+        private void send(Acc acc, Vin v, ZonedDateTime time) {
+            long epoch = time.toEpochSecond();
+            long useAfter;
+            synchronized (store) {
+                Model.Usage u = run.usage(acc.a, time);
+                u.used++;
+                u.lastUsed = epoch;
+                u.useAfter = epoch + Math.round(ScheduleSupport.intervalSeconds(acc.a)
+                        * ThreadLocalRandom.current().nextDouble(0.8, 1.2));
+                useAfter = u.useAfter;
+            }
+            dirty = true;
+            if (profile.respectPause) acc.readyAt = useAfter * 1000;
+            ApiCaller.Issued info = new ApiCaller.Issued(v.vin(), v.catalog(), acc.key, acc.a.proxy, v.brand(),
+                    profile.cacheId, profile.pool, v.queueId(), RunService.maxUsage(acc.a), useAfter, database);
+            Job job = new Job(acc, v, info);
+            free.poll();
+            inFlight++;
+            sent++;
+            try {
+                api.callAsync(run.apiUrl(settings.api, acc.a, v.vin()), info).whenComplete((d, error) -> {
+                    writing.incrementAndGet();
+                    writers.execute(() -> process(job, d, error));
+                });
+            } catch (RuntimeException e) {
+                log.error("Не удалось отправить запрос для VIN {}", v.vin(), e);
+                release(job);
+                queue.addFirst(v);
+                sent--;
+                pause("Не удалось отправить запрос, проверьте настройки API: " + e.getMessage());
+            }
+        }
+
+        // ---- потоки записи ----
+
+        /** Выполняется в пуле записи. Диспетчер получает событие в любом случае. */
+        private void process(Job job, ApiCaller.Done d, Throwable error) {
+            Unwritten failed = null;
+            try {
+                if (error == null && !d.apiDown() && opt.writeDb) {
+                    ApiCaller.Result r = d.result();
+                    DbWriter.Plan plan = writer.build(job.info(), r.outcome(), r.message(), r.body(), d.dump());
+                    if (plan != null) failed = write(job.vin().vin(), plan);
+                }
+            } catch (RuntimeException e) {
+                log.error("Ошибка обработки ответа по VIN {}", job.vin().vin(), e);
+                error = e;
+            } finally {
+                Unwritten result = failed;
+                Throwable broken = error;
+                events.add(() -> received(job, d, broken, result));
+                writing.decrementAndGet();
+            }
+        }
+
+        /** Запись с повторами. Возвращает план, если записать не удалось и его можно повторить. */
+        private Unwritten write(String vin, DbWriter.Plan plan) {
+            SQLException last = null;
+            for (int attempt = 0; attempt < 3; attempt++) {
+                try {
+                    if (attempt > 0) Thread.sleep(2000L * attempt);
+                    writer.execute(plan);
+                    return null;
+                } catch (DbWriter.CommitUnknownException e) {
+                    log.error("VIN {}: результат записи неизвестен", vin, e);
+                    events.add(() -> event(vin + ": " + e.getMessage()));
+                    return null;
+                } catch (SQLException e) {
+                    last = e;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            log.error("VIN {}: не записано в базу", vin, last);
+            String text = last == null ? "прервано" : last.getMessage();
+            events.add(() -> event(vin + ": не записано. " + text));
+            return new Unwritten(vin, plan);
+        }
+
+        // ---- события ----
+
+        private void release(Job job) {
+            inFlight--;
+            free.add(System.currentTimeMillis() + Math.round(opt.delaySeconds * 1000));
+            idle.add(job.acc());
+        }
+
+        private void saved(String vin, Unwritten failed) {
+            if (failed == null) {
+                written++;
+                dbFails = 0;
+                held.remove(vin);
+            } else {
+                unwritten.add(failed);
+                if (++dbFails >= DB_FAIL_LIMIT && !paused) pause("База не принимает записи, проверьте PostgreSQL");
+            }
+        }
+
+        private void received(Job job, ApiCaller.Done d, Throwable error, Unwritten failed) {
+            release(job);
+            Acc acc = job.acc();
+            if (error != null) {
+                errors++;
+                event(job.vin().vin() + ": " + error);
+                return;
+            }
+            if (d.apiDown()) {
+                // запрос не дошёл: VIN и лимит возвращаются, в базу ничего не пишется
+                synchronized (store) {
+                    Model.Usage u = run.usage(acc.a, ZonedDateTime.now());
+                    if (u.used > 0) u.used--;
+                }
+                sent--;
+                queue.addFirst(job.vin());
+                acc.readyAt = System.currentTimeMillis() + 5000;
+                if (++apiDown >= API_DOWN_LIMIT && !paused) pause(d.result().message());
+                return;
+            }
+            apiDown = 0;
+            if (opt.writeDb) saved(job.vin().vin(), failed);
+            String outcome = d.result().outcome();
+            long rest = 0;
+            switch (outcome) {
+                case "ok" -> ok++;
+                case "404", "406" -> notFound++;
+                case "401" -> rest = settings.delay401;
+                case "402" -> rest = settings.delay402;
+                case "403" -> rest = settings.delay403;
+                default -> {
+                    errors++;
+                    if (d.result().message().contains("Too many requests")) rest = 600;
+                }
+            }
+            if ("401".equals(outcome) || "402".equals(outcome) || "403".equals(outcome)) denied++;
+            if (!"err".equals(outcome)) acc.errors = 0;
+            else if (++acc.errors >= MAX_ACCOUNT_ERRORS) {
+                acc.off = true;
+                // VIN, которые больше некому отдать, убираются из пачки
+                queue.removeIf(v -> accounts.stream().noneMatch(a -> !a.off && matches(a, v)));
+                event(acc.key + ": " + MAX_ACCOUNT_ERRORS + " ошибок подряд, отключён до следующего запуска");
+            }
+            if (rest > 0) acc.readyAt = Math.max(acc.readyAt, System.currentTimeMillis() + rest * 1000);
+            if (!"ok".equals(outcome)) event(job.vin().vin() + " · " + acc.key + ": " + d.result().message());
+        }
+
+        // ---- выбор пачки ----
+
+        private void select() {
+            lastSelect = System.currentTimeMillis();
+            ZonedDateTime time = ZonedDateTime.now();
+            try (Connection c = db.open(settings.db)) {
+                if (!loaded) loadPauses(c);
+                List<Model.Rules> rules = new ArrayList<>();
+                synchronized (store) {
+                    for (Acc a : accounts) {
+                        if (!a.off && a.readyAt <= lastSelect && ScheduleSupport.isWorkingTime(a.a, time)
+                                && !ScheduleSupport.limitReached(a.a, run.usage(a.a, time).used)) {
+                            rules.add(a.a.rules);
+                        }
+                    }
+                }
+                if (rules.isEmpty()) {
+                    message = "Ожидание свободных аккаунтов";
+                    if (!loaded && !opt.continuous) pause("Сейчас нет свободных аккаунтов (график, лимит или пауза)");
+                    return;
+                }
+                int target = 2 * rules.size();
+                if (queue.size() >= target) return;
+                List<Map<String, Object>> rows = db.all(c, run.queueSql(profile, rules, target + held.size()));
+                List<Vin> fresh = new ArrayList<>();
+                for (Map<String, Object> row : rows) {
+                    if (queue.size() + fresh.size() >= target) break;
+                    String vin = String.valueOf(row.get("vin")).trim();
+                    if (!held.add(vin)) continue;
+                    Object brand = row.get("brand");
+                    Object catalog = row.get("catalog");
+                    fresh.add(new Vin(((Number) row.get("vin_queue_id")).longValue(), vin,
+                            brand == null ? "" : brand.toString().trim(),
+                            catalog == null ? "" : catalog.toString().trim()));
+                }
+                Set<String> known = known(c, fresh);
+                int added = 0;
+                for (Vin v : fresh) {
+                    if (known.contains(v.vin())) drop(v);
+                    else if (accounts.stream().anyMatch(a -> !a.off && matches(a, v))) {
+                        queue.add(v);
+                        added++;
+                    } // без подходящего аккаунта VIN остаётся в held и больше не выбирается
+                }
+                loaded = true;
+                exhausted = fresh.isEmpty();
+                if (added > 0) event("Выбрано из очереди VIN: " + added);
+            } catch (SQLException e) {
+                log.error("Не удалось выбрать VIN", e);
+                pause("Ошибка PostgreSQL: " + e.getMessage());
+            }
+        }
+
+        /** Паузы аккаунтов из таблицы account (как в ручном режиме). */
+        private void loadPauses(Connection c) throws SQLException {
+            Map<String, Long> pauses = new HashMap<>();
+            for (Map<String, Object> row : db.all(c, "select name, max(use_after) as use_after from account where pool = "
+                    + Sql.quote(profile.pool) + " and date = current_date group by name")) {
+                if (row.get("use_after") instanceof Number n) pauses.put(String.valueOf(row.get("name")), n.longValue());
+            }
+            for (Acc a : accounts) a.readyAt = Math.max(a.readyAt, pauses.getOrDefault(a.key, 0L) * 1000);
+        }
+
+        /** VIN пачки, уже лежащие в vin_cache или vin_ban. */
+        private Set<String> known(Connection c, List<Vin> batch) throws SQLException {
+            Set<String> found = new HashSet<>();
+            for (int from = 0; from < batch.size(); from += 1000) {
+                String in = String.join(", ", batch.subList(from, Math.min(batch.size(), from + 1000)).stream()
+                        .map(v -> Sql.quote(v.vin())).toList());
+                String where = " where cache_id = " + Sql.quote(profile.cacheId) + " and vin in (" + in + ")";
+                for (Map<String, Object> row : db.all(c, "select vin from vin_cache" + where
+                        + " union select vin from vin_ban" + where)) {
+                    found.add(String.valueOf(row.get("vin")).trim());
+                }
+            }
+            return found;
+        }
+
+        private void drop(Vin v) {
+            skipped++;
+            if (!opt.writeDb) return;
+            ApiCaller.Issued info = new ApiCaller.Issued(v.vin(), v.catalog(), "-", "", v.brand(), profile.cacheId,
+                    profile.pool, v.queueId(), 0, 0, database);
+            writing.incrementAndGet();
+            writers.execute(() -> {
+                try {
+                    writer.removeFromQueue(info);
+                    events.add(() -> {
+                        held.remove(v.vin());
+                        writing.decrementAndGet();
+                    });
+                } catch (SQLException | RuntimeException e) {
+                    log.warn("VIN {} не удалён из очереди", v.vin(), e);
+                    writing.decrementAndGet();
+                }
+            });
+        }
+
+        // ---- служебное ----
+
+        /** vinman.json большой: сохраняется не на каждый запрос, а раз в 5 секунд. */
+        private void save(boolean now) {
+            if (!dirty || (!now && System.currentTimeMillis() - lastSave < 5000)) return;
+            lastSave = System.currentTimeMillis();
+            try {
+                store.save();
+                dirty = false;
+            } catch (RuntimeException e) {
+                log.error("Не удалось сохранить счётчики", e);
+            }
+        }
+
+        private void event(String text) {
+            lines.addFirst(LocalDateTime.now().format(DateTimeFormatter.ofPattern("HH:mm:ss")) + " " + text);
+            while (lines.size() > EVENT_LINES) lines.removeLast();
+        }
+
+        void publish() {
+            String state = done ? "finished" : abort ? "stopping" : paused ? "paused" : "running";
+            status = new Status(state, message, profile.id, threads, accounts.size(),
+                    (int) accounts.stream().filter(a -> a.off).count(), queue.size(), inFlight, writing.get(),
+                    unwritten.size(), sent, ok, notFound, denied, errors, skipped, written, List.copyOf(lines));
+        }
+    }
+}

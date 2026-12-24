@@ -1,0 +1,68 @@
+// Пакетная обработка: запуск, пауза и опрос состояния
+const BT_STATES = {idle: 'не запущена', running: 'работает', paused: 'остановлена', stopping: 'завершается', finished: 'закончена'};
+let btBusy = false;
+
+function btShow(s) {
+  const active = ['running', 'paused', 'stopping'].includes(s.state);
+  const ended = batchActive && !active;
+  batchActive = active;
+  $('#btState').textContent = BT_STATES[s.state];
+  $('#btState').className = 'pill' + (s.state === 'running' ? ' on' : active ? ' wait' : '');
+  $('#btSingle').hidden = $('#btMulti').hidden = active;
+  $('#btPause').hidden = s.state !== 'running';
+  $('#btResume').hidden = s.state !== 'paused';
+  $('#btAbort').hidden = !active || s.state === 'stopping';
+  for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btLoop']) $('#' + id).disabled = active;
+  if (!active) $('#btThreads').disabled = $('#btAll').checked;
+  $('#next').disabled = !profileId || active;
+  if (s.state === 'idle') return;
+  const name = state?.profiles.find(p => p.profile.id === s.profileId)?.profile.name ?? '';
+  $('#btMessage').hidden = false;
+  $('#btMessage').textContent = `${name}: ${s.message}`;
+  $('#btMessage').className = 'notice' + (s.state === 'paused' ? ' warn' : '');
+  $('#btStats').innerHTML = [['Потоков / аккаунтов', `${s.threads} / ${s.accounts}`], ['Отключено аккаунтов', s.accountsOff],
+    ['VIN в пачке', s.queued], ['Ждут ответа', s.inFlight], ['Пишутся в базу', s.writing], ['Не записано', s.unwritten],
+    ['Отправлено', s.sent], ['Успех', s.ok], ['Не найдено', s.notFound], ['Отказ доступа', s.denied], ['Ошибки', s.errors],
+    ['Уже в кэше / бане', s.skipped], ['Записано', s.written]]
+    .map(([k, v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join('');
+  $('#btLogBox').hidden = !s.events.length;
+  $('#btLog').textContent = s.events.join('\n');
+  if (ended) load().catch(e => console.error('VINMAN:', e));
+}
+
+async function btStart(threads) {
+  if (!profileId) return toast('Сначала создайте конфигурацию', true);
+  const writeDb = $('#btWrite').checked;
+  const text = writeDb ? 'Результаты будут записываться в базу автоматически. Запустить?'
+    : 'Без записи в базу: запросы к API уйдут, а результаты не сохранятся. Запустить?';
+  if (!confirm(text)) return;
+  $('#btSingle').disabled = $('#btMulti').disabled = true;
+  try {
+    btShow(await api(`/profiles/${profileId}/batch`, 'POST', {threads, delaySeconds: +$('#btDelay').value,
+      rampMillis: Math.round(+$('#btRamp').value), continuous: $('#btLoop').checked, writeDb}));
+  } finally { $('#btSingle').disabled = $('#btMulti').disabled = false; }
+}
+
+$('#btSingle').onclick = guard(() => btStart(1));
+$('#btMulti').onclick = guard(() => {
+  const all = $('#btAll').checked, n = Math.floor(+$('#btThreads').value);
+  if (!all && !(n >= 1)) return toast('Укажите число потоков', true);
+  return btStart(all ? 0 : n);
+});
+$('#btAll').onchange = e => { $('#btThreads').disabled = e.target.checked; };
+for (const [id, action] of [['btPause', 'pause'], ['btResume', 'resume'], ['btAbort', 'abort']]) {
+  $('#' + id).onclick = guard(async () => {
+    if (action === 'abort' && !confirm('Завершить обработку? Оставшаяся пачка будет отброшена.')) return;
+    btShow(await api('/batch/' + action, 'POST'));
+  });
+}
+
+async function btPoll() {
+  if (btBusy) return;
+  btBusy = true;
+  try { btShow(await api('/batch')); }
+  catch (e) { console.error('VINMAN: не удалось получить состояние обработки', e); }
+  finally { btBusy = false; }
+}
+btPoll();
+setInterval(() => { if (!document.hidden) btPoll(); }, 1000);

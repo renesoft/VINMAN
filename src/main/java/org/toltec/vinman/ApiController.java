@@ -35,13 +35,17 @@ public class ApiController {
     private final ApiCaller caller;
     private final DbWriter writer;
 
-    public ApiController(Store store, DbService db, RunService run, ApiCaller caller, DbWriter writer) {
+    public ApiController(Store store, DbService db, RunService run, ApiCaller caller, DbWriter writer,
+                         BatchService batch) {
+        this.batch = batch;
         this.writer = writer;
         this.caller = caller;
         this.store = store;
         this.db = db;
         this.run = run;
     }
+
+    private final BatchService batch;
 
     public record AccountView(Model.Account account, String key, int used, long intervalSeconds, boolean working) {
     }
@@ -193,7 +197,25 @@ public class ApiController {
 
     @PostMapping("/profiles/{id}/next-vin")
     public RunService.Response nextVin(@PathVariable("id") String id) throws SQLException {
+        if (batch.active()) throw new IllegalArgumentException("Идёт пакетная обработка: сначала завершите её");
         return run.next(id);
+    }
+
+    @PostMapping("/profiles/{id}/batch")
+    public BatchService.Status startBatch(@PathVariable("id") String id, @RequestBody BatchService.Options options)
+            throws SQLException {
+        return batch.start(id, options);
+    }
+
+    @GetMapping("/batch")
+    public BatchService.Status batchStatus() {
+        return batch.status();
+    }
+
+    /** action: pause, resume, abort */
+    @PostMapping("/batch/{action}")
+    public BatchService.Status batchControl(@PathVariable("action") String action) {
+        return batch.control(action);
     }
 
     /** Долгий запрос (до 600 с), поэтому без блокировки store. */

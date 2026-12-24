@@ -63,7 +63,7 @@ public class RunService {
             return stop("no_account", p.accounts.isEmpty() ? "В конфигурации нет аккаунтов" : "Нет свободных аккаунтов", skipped);
         }
 
-        String select = queueSql(p, candidates);
+        String select = queueSql(p, candidates.stream().map(c -> c.account().rules).toList(), 1);
         List<QueryBuilder.Step> executed = new ArrayList<>();
         executed.add(new QueryBuilder.Step("Выбрать VIN из очереди", "VinQueue::getQueueItems", select));
 
@@ -148,20 +148,20 @@ public class RunService {
     }
 
     /** VinQueue::getQueueItems с criteria: правила конфигурации И (правила любого свободного аккаунта). */
-    private String queueSql(Model.Profile p, List<Candidate> candidates) {
+    String queueSql(Model.Profile p, List<Model.Rules> accountRules, int limit) {
         List<String> where = new ArrayList<>();
         where.add("cache_id = " + Sql.quote(p.cacheId));
         where.add("try_count < 3");
         where.add("try_after < now()");
         String own = RuleMatcher.toSql(p.rules);
         if (own != null) where.add(own);
-        List<String> any = candidates.stream().map(c -> RuleMatcher.toSql(c.account().rules)).toList();
+        List<String> any = accountRules.stream().map(RuleMatcher::toSql).toList();
         if (any.stream().noneMatch(java.util.Objects::isNull)) {
             where.add("(" + String.join(" or ", any.stream().distinct().map(s -> "(" + s + ")").toList()) + ")");
         }
         where.add("added < now()");
         return "select *\nfrom vin_queue\nwhere " + String.join("\n  and ", where)
-                + "\norder by priority, random()\nlimit 1;";
+                + "\norder by priority, random()\nlimit " + limit + ";";
     }
 
     public Model.Usage usage(Model.Account a, ZonedDateTime now) {
@@ -181,7 +181,7 @@ public class RunService {
                 .replace("{postfix}", a.postfix);
     }
 
-    private String apiUrl(Model.Api api, Model.Account a, String vin) {
+    String apiUrl(Model.Api api, Model.Account a, String vin) {
         StringBuilder url = new StringBuilder("http://").append(api.host).append(':').append(api.port)
                 .append(api.path.startsWith("/") ? api.path : "/" + api.path)
                 .append("?login=").append(enc(a.login))
@@ -201,7 +201,7 @@ public class RunService {
     }
 
     /** max_usage в таблице account - суточный: часовой лимит × часы окна. */
-    private static int maxUsage(Model.Account a) {
+    static int maxUsage(Model.Account a) {
         if (a.hourlyLimit <= 0) return 999999;
         return (int) Math.min(999999L, a.hourlyLimit * ((ScheduleSupport.windowSeconds(a) + 3599) / 3600));
     }

@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VINMAN</title>
-<link rel="stylesheet" href="app.css?v=400.4">
+<link rel="stylesheet" href="app.css?v=401.1">
 </head>
 <body>
 <aside>
@@ -15,7 +15,7 @@
     <button data-page="settings">Настройки</button>
     <button data-page="proxy">Прокси</button>
   </nav>
-  <div class="safe"><i></i>База меняется только по кнопке<br>«Занести в базу», по одной строке</div>
+  <div class="safe"><i></i>База меняется по кнопке<br>«Занести в базу» или пакетом,<br>по одной строке</div>
 </aside>
 
 <main>
@@ -27,6 +27,29 @@
 
   <section id="page-run">
     <div class="stats" id="stats"></div>
+    <div class="card" id="batchCard">
+      <div class="row between"><h2>Пакетная обработка</h2><span class="pill" id="btState">не запущена</span></div>
+      <div class="grid">
+        <label>Потоков<input type="number" id="btThreads" min="1" value="10"></label>
+        <label class="check end"><input type="checkbox" id="btAll"> Все (по числу аккаунтов)</label>
+        <label>Принудительная задержка, сек<input type="number" id="btDelay" min="0" step="0.1" value="0"></label>
+        <label>Пауза между отправками, мс<input type="number" id="btRamp" min="0" value="50"></label>
+        <label class="check wide"><input type="checkbox" id="btWrite" checked> Записывать результаты в базу автоматически</label>
+        <label class="check wide"><input type="checkbox" id="btLoop"> Брать следующие пачки, пока в очереди есть VIN</label>
+      </div>
+      <div class="row end-row">
+        <button type="button" class="ghost" id="btSingle">Запустить в 1 поток</button>
+        <button type="button" class="primary" id="btMulti">Запустить многопоточно</button>
+        <button type="button" class="danger" id="btPause" hidden>Остановить</button>
+        <button type="button" class="primary" id="btResume" hidden>Продолжить</button>
+        <button type="button" class="ghost" id="btAbort" hidden>Завершить</button>
+      </div>
+      <p class="muted small">Задержка: сколько поток ждёт после ответа перед следующим запросом. «Остановить» прекращает новые отправки,
+        ответы на уже отправленные запросы принимаются и записываются.</p>
+      <div class="notice" id="btMessage" hidden></div>
+      <div class="stats" id="btStats"></div>
+      <details id="btLogBox" hidden><summary>События (последние 100)</summary><pre class="code wrap" id="btLog"></pre></details>
+    </div>
     <div class="card hero">
       <div><div class="eyebrow">Текущий VIN</div><div id="vin" class="vin">—</div><div id="vinMeta" class="muted">Нажмите «Получить VIN»</div></div>
       <button id="next" class="primary big">Получить VIN</button>
@@ -210,7 +233,8 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=400.4"></script>
-<script src="proxy.js?v=400.4"></script>
+<script src="app.js?v=401.1"></script>
+<script src="proxy.js?v=401.1"></script>
+<script src="batch.js?v=401.1"></script>
 </body>
 </html>

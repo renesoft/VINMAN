@@ -38,8 +38,18 @@ public class DbWriter {
                       String where, List<Object> whereArgs) {
     }
 
-    private record Plan(ApiCaller.Issued info, List<Op> ops) {
+    record Plan(ApiCaller.Issued info, List<Op> ops) {
     }
+
+    /** Ошибка на commit: неизвестно, записано или нет, поэтому повторять нельзя. */
+    static final class CommitUnknownException extends SQLException {
+        CommitUnknownException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
+    /** Записи одного аккаунта идут строго по очереди, разных - параллельно. */
+    private final Object[] locks = java.util.stream.IntStream.range(0, 64).mapToObj(i -> new Object()).toArray();
 
     public record Prepared(String id, List<QueryBuilder.Step> steps) {
     }
@@ -60,9 +70,20 @@ public class DbWriter {
 
     /** Строит план изменений по исходу вызова API. Ничего не выполняет. */
     public Prepared prepare(ApiCaller.Issued i, String outcome, String message, String body, String dump) {
+        Plan plan = build(i, outcome, message, body, dump);
+        if (plan == null) return new Prepared(null, List.of());
+        String id = UUID.randomUUID().toString();
+        synchronized (plans) {
+            plans.put(id, plan);
+        }
+        return new Prepared(id, plan.ops().stream().map(DbWriter::preview).toList());
+    }
+
+    /** План без сохранения в списке одноразовых номеров (для пакетного режима). */
+    Plan build(ApiCaller.Issued i, String outcome, String message, String body, String dump) {
         if (i.vin().isBlank() || i.cacheId().isBlank() || i.pool().isBlank() || i.account().isBlank()) {
             log.warn("План изменений не построен: пустые vin, cache_id, pool или account");
-            return new Prepared(null, List.of());
+            return null;
         }
         int delay;
         synchronized (store) {
@@ -137,11 +158,12 @@ public class DbWriter {
             default -> ops.add(counter("error", "AccountPool::markError"));
         }
 
-        String id = UUID.randomUUID().toString();
-        synchronized (plans) {
-            plans.put(id, new Plan(i, List.copyOf(ops)));
-        }
-        return new Prepared(id, ops.stream().map(DbWriter::preview).toList());
+        return new Plan(i, List.copyOf(ops));
+    }
+
+    /** VIN уже есть в кэше или в бане: удалить только его строку из очереди. */
+    void removeFromQueue(ApiCaller.Issued i) throws SQLException {
+        execute(new Plan(i, List.of(queue(i, Kind.DELETE, "Удалить VIN из очереди", "VinQueue::remove", ""))));
     }
 
     private static Op account(String title, String source, String set, Object... args) {
@@ -160,48 +182,62 @@ public class DbWriter {
     }
 
     /** Выполняет план один раз. */
-    public synchronized String apply(String id) throws SQLException {
+    public String apply(String id) throws SQLException {
         Plan plan;
         synchronized (plans) {
             plan = plans.remove(id);
         }
         if (plan == null) throw new IllegalArgumentException("Эти изменения уже внесены или устарели");
 
-        boolean commitStarted = false;
         try {
-            Model.Db config;
-            synchronized (store) {
-                config = store.data().settings.db;
-            }
-            if (!DbService.identity(config).equals(plan.info().database())) {
-                throw new SQLException("Настройки базы изменились после получения VIN");
-            }
-            try (Connection c = db.openForWrite(config)) {
-                try {
-                    try (Statement s = c.createStatement()) {
-                        s.execute("SET LOCAL lock_timeout = '10s'");
-                        s.execute("SET LOCAL statement_timeout = '30s'");
-                    }
-                    Map<Ref, Object> refs = new LinkedHashMap<>();
-                    for (Op op : plan.ops()) run(c, op, refs);
-                    commitStarted = true;
-                    c.commit();
-                } finally {
-                    if (!commitStarted) c.rollback();
-                }
-            }
-        } catch (SQLException | RuntimeException e) {
+            execute(plan);
+        } catch (CommitUnknownException e) {
+            log.error("Изменения для VIN {}: результат неизвестен", plan.info().vin(), e);
+            throw e;
+        } catch (SQLException e) {
             log.error("Изменения для VIN {} не внесены", plan.info().vin(), e);
-            if (commitStarted) {
-                throw new SQLException("Ошибка при commit, результат неизвестен - проверьте базу. " + e.getMessage(), e);
-            }
             synchronized (plans) {
                 plans.put(id, plan); // ничего не изменено, можно повторить
             }
-            throw new SQLException("Всё отменено, база не изменена. " + e.getMessage(), e);
+            throw e;
+        }
+        return "Изменения внесены в базу";
+    }
+
+    /** Одна транзакция на весь план. */
+    void execute(Plan plan) throws SQLException {
+        synchronized (locks[Math.floorMod((plan.info().pool() + "|" + plan.info().account()).hashCode(), locks.length)]) {
+            boolean commitStarted = false;
+            try {
+                Model.Db config;
+                synchronized (store) {
+                    config = store.data().settings.db;
+                }
+                if (!DbService.identity(config).equals(plan.info().database())) {
+                    throw new SQLException("Настройки базы изменились после получения VIN");
+                }
+                try (Connection c = db.openForWrite(config)) {
+                    try {
+                        try (Statement s = c.createStatement()) {
+                            s.execute("SET LOCAL lock_timeout = '10s'");
+                            s.execute("SET LOCAL statement_timeout = '30s'");
+                        }
+                        Map<Ref, Object> refs = new LinkedHashMap<>();
+                        for (Op op : plan.ops()) run(c, op, refs);
+                        commitStarted = true;
+                        c.commit();
+                    } finally {
+                        if (!commitStarted) c.rollback();
+                    }
+                }
+            } catch (SQLException | RuntimeException e) {
+                if (commitStarted) {
+                    throw new CommitUnknownException("Ошибка при commit, результат неизвестен - проверьте базу. " + e.getMessage(), e);
+                }
+                throw new SQLException("Всё отменено, база не изменена. " + e.getMessage(), e);
+            }
         }
         log.info("Изменения для VIN {} внесены, операций: {}", plan.info().vin(), plan.ops().size());
-        return "Изменения внесены в базу";
     }
 
     private void run(Connection c, Op op, Map<Ref, Object> refs) throws SQLException {
