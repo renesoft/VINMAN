@@ -59,7 +59,7 @@ public class DbWriter {
     }
 
     /** Строит план изменений по исходу вызова API. Ничего не выполняет. */
-    public Prepared prepare(ApiCaller.Issued i, String outcome, String message, String body) {
+    public Prepared prepare(ApiCaller.Issued i, String outcome, String message, String body, String dump) {
         if (i.vin().isBlank() || i.cacheId().isBlank() || i.pool().isBlank() || i.account().isBlank()) {
             log.warn("План изменений не построен: пустые vin, cache_id, pool или account");
             return new Prepared(null, List.of());
@@ -106,7 +106,7 @@ public class DbWriter {
             default -> message.length() > 250 ? message.substring(0, 250) : message;
         };
         ops.add(new Op(Kind.UPDATE, "Закрыть запись в журнале", "ParseLog::markUsageResult", "parse_log",
-                "result = ?, note = ?, finished = now(), dump = 'YTowOnt9'", List.of(result, note),
+                "result = ?, note = ?, finished = now(), dump = ?", List.of(result, note, dump),
                 "parse_log_id = ?", List.of(Ref.PARSE_LOG_ID)));
 
         switch (outcome) {

@@ -79,13 +79,15 @@ public class ApiCaller {
             throw new IllegalArgumentException("Этот вызов уже выполнен или устарел: получите VIN заново");
         }
         List<String> lines = new ArrayList<>();
-        Result r = execute(url, info, lines); // здесь body полный: он пойдёт в vin_cache
-        DbWriter.Prepared plan = writer.prepare(info, r.outcome(), r.message(), r.body());
+        List<ParseLogDump.Item> items = new ArrayList<>(); // лог для parse_log.dump
+        Result r = execute(url, info, lines, items); // здесь body полный: он пойдёт в vin_cache
+        if (!"ok".equals(r.outcome())) items.add(ParseLogDump.Item.of("ERROR", r.message()));
+        DbWriter.Prepared plan = writer.prepare(info, r.outcome(), r.message(), r.body(), ParseLogDump.encode(items));
         return new Result(r.outcome(), r.message(), r.status(), r.log(), cut(r.body(), BODY_LIMIT),
                 plan.id(), plan.steps());
     }
 
-    private Result execute(String url, Issued info, List<String> lines) {
+    private Result execute(String url, Issued info, List<String> lines, List<ParseLogDump.Item> items) {
         add(lines, info, "INFO", url.replaceAll("([?&]password=)[^&]*", "$1***"));
 
         HttpResponse<String> response;
@@ -118,7 +120,9 @@ public class ApiCaller {
         for (int step = 0; ; step++) {
             List<String> values = response.headers().allValues("X-Message-Step-" + step);
             if (values.isEmpty()) break;
-            add(lines, info, "INFO", decode(String.join(", ", values)));
+            String message = decode(String.join(", ", values));
+            add(lines, info, "INFO", message);
+            items.add(ParseLogDump.Item.of("INFO", message));
         }
 
         int status = response.statusCode();
