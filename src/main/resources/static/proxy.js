@@ -15,7 +15,7 @@ function pxProtocolUi() {
 }
 async function pxLoad() {
   let d;
-  try { d = await api('/reverse-proxy'); } catch (e) { $('#pxInfo').textContent = 'нет связи с программой'; return; }
+  try { d = await api('/reverse-proxy'); } catch (e) { console.error('VINMAN: состояние прокси', e); $('#pxInfo').textContent = 'нет связи с программой'; return; }
   if (!pxFilled) {
     pxFilled = true;
     $('#pxHost').value = d.serverHost;
@@ -48,6 +48,7 @@ async function pxSend(btn, method, path, body) {
     out.className = 'good';
     out.textContent = r.message;
   } catch (e) {
+    console.error('VINMAN: прокси', e);
     out.className = 'bad';
     out.textContent = e.message;
   }

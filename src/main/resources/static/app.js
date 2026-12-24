@@ -13,10 +13,10 @@ const limitReached = (a, used) => a.hourlyLimit > 0 && used >= a.hourlyLimit;
 // свёрнутые блоки запоминаются в браузере
 const COLLAPSE_KEY = 'vinman.collapsed';
 let collapsed = new Set();
-try { collapsed = new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY)) || []); } catch (e) { /* хранилище недоступно */ }
+try { collapsed = new Set(JSON.parse(localStorage.getItem(COLLAPSE_KEY)) || []); } catch (e) { console.warn('VINMAN: хранилище браузера недоступно', e); }
 const groupKey = login => JSON.stringify([profileId, login]);
 function saveCollapsed() {
-  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...collapsed])); } catch (e) { /* хранилище недоступно */ }
+  try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify([...collapsed])); } catch (e) { console.warn('VINMAN: хранилище браузера недоступно', e); }
 }
 
 function syncClock(server) {
@@ -32,11 +32,19 @@ function tick() {
   $$('.serverTime').forEach(el => el.textContent = `${iso.slice(8, 10)}.${iso.slice(5, 7)} ${iso.slice(11, 19)}`);
 }
 
+window.addEventListener('error', e => console.error('VINMAN: ошибка скрипта', e.error || e.message, `${e.filename}:${e.lineno}`));
+window.addEventListener('unhandledrejection', e => console.error('VINMAN: необработанная ошибка', e.reason));
+
 async function api(path, method = 'GET', body) {
   const res = await fetch('/api' + path, {method, headers: body ? {'Content-Type': 'application/json'} : {}, body: body && JSON.stringify(body)});
   const text = await res.text();
-  const data = text ? JSON.parse(text) : null;
-  if (!res.ok) throw new Error(data?.message || data?.error || res.status);
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; }
+  catch (e) { console.error(`VINMAN: ${method} /api${path}: ответ не JSON (${res.status})`, text); throw e; }
+  if (!res.ok) {
+    console.error(`VINMAN: ${method} /api${path} -> ${res.status}`, data);
+    throw new Error(data?.message || data?.error || res.status);
+  }
   return data;
 }
 function toast(msg, bad) {
@@ -46,7 +54,7 @@ function toast(msg, bad) {
   clearTimeout(t.timer);
   t.timer = setTimeout(() => t.className = '', 4500);
 }
-const guard = fn => async e => { try { await fn(e); } catch (err) { toast(err.message, true); } };
+const guard = fn => async e => { try { await fn(e); } catch (err) { console.error('VINMAN:', err); toast(err.message, true); } };
 const current = () => state.profiles.find(p => p.profile.id === profileId);
 
 async function load() {
@@ -330,5 +338,5 @@ setInterval(async () => {
     state = await api('/state');
     syncClock(state.server);
     renderLive(current()?.accounts ?? []);
-  } catch (e) { /* нет связи: повторим позже */ }
+  } catch (e) { console.error('VINMAN: не удалось обновить данные', e); }
 }, 30000);

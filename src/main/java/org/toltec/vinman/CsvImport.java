@@ -9,6 +9,8 @@ import java.util.Map;
 
 /** CSV: login,account_name,password,proxy[,postfix,hourly_limit,work_from,work_to,allow_wmi,deny_wmi,allow_brand,deny_brand] */
 public final class CsvImport {
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(CsvImport.class);
+
     private CsvImport() {
     }
 
@@ -62,6 +64,7 @@ public final class CsvImport {
                 String daily = row.getOrDefault("daily_limit", ""); // CSV старого формата
                 if (limit.isEmpty() && !daily.isEmpty()) ScheduleSupport.migrateDailyLimit(a, Integer.parseInt(daily));
             } catch (RuntimeException e) {
+                log.warn("Импорт CSV: ошибка в строке {}", i + 1, e);
                 errors.add("Строка " + (i + 1) + ": неверный лимит или время (формат 08:00)");
                 continue;
             }

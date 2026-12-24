@@ -1,5 +1,7 @@
 package org.toltec.vinman.tunnel;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
@@ -11,6 +13,8 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api/reverse-proxy")
 public class ReverseProxyController {
+
+    private static final Logger log = LoggerFactory.getLogger(ReverseProxyController.class);
 
     public record Form(String serverHost, int serverPort, boolean autoConnect, String protocol, String linkKey) {
     }
@@ -39,6 +43,7 @@ public class ReverseProxyController {
             manager.save(toSettings(form));
             return result(true, "Сохранено");
         } catch (IllegalArgumentException | IllegalStateException | IOException e) {
+            log.warn("Reverse-proxy: ошибка запроса", e);
             return result(false, e.getMessage());
         }
     }
@@ -48,6 +53,7 @@ public class ReverseProxyController {
         try {
             return result(true, manager.test(toSettings(form)));
         } catch (IllegalArgumentException | IOException e) {
+            log.warn("Reverse-proxy: ошибка запроса", e);
             return result(false, e.getMessage());
         }
     }
@@ -58,6 +64,7 @@ public class ReverseProxyController {
             manager.connect();
             return result(true, "Подключаюсь…");
         } catch (IllegalStateException e) {
+            log.warn("Reverse-proxy: ошибка запроса", e);
             return result(false, e.getMessage());
         }
     }
@@ -68,6 +75,7 @@ public class ReverseProxyController {
             manager.disconnect();
             return result(true, "Отключено");
         } catch (IllegalStateException e) {
+            log.warn("Reverse-proxy: ошибка запроса", e);
             return result(false, e.getMessage());
         }
     }

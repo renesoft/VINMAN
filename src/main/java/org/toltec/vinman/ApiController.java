@@ -1,6 +1,9 @@
 package org.toltec.vinman;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -23,6 +26,8 @@ import java.util.Map;
 @RestController
 @RequestMapping("/api")
 public class ApiController {
+    private static final Logger log = LoggerFactory.getLogger(ApiController.class);
+
     private final Store store;
     private final DbService db;
     private final RunService run;
@@ -192,12 +197,22 @@ public class ApiController {
     @ExceptionHandler(SQLException.class)
     @ResponseStatus(HttpStatus.BAD_GATEWAY)
     public Map<String, String> sqlError(SQLException e) {
+        log.error("Ошибка PostgreSQL", e);
         return Map.of("message", "PostgreSQL: " + e.getMessage());
     }
 
-    @ExceptionHandler({IllegalArgumentException.class, java.time.DateTimeException.class})
+    @ExceptionHandler({IllegalArgumentException.class, java.time.DateTimeException.class,
+            HttpMessageNotReadableException.class})
     @ResponseStatus(HttpStatus.BAD_REQUEST)
     public Map<String, String> badRequest(Exception e) {
+        log.warn("Неверный запрос", e);
         return Map.of("message", String.valueOf(e.getMessage()));
+    }
+
+    @ExceptionHandler(RuntimeException.class)
+    @ResponseStatus(HttpStatus.INTERNAL_SERVER_ERROR)
+    public Map<String, String> unexpected(RuntimeException e) {
+        log.error("Внутренняя ошибка", e);
+        return Map.of("message", "Внутренняя ошибка: " + e);
     }
 }
