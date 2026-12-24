@@ -73,7 +73,6 @@ function render() {
   if (p) {
     for (const k of ['name', 'pool', 'cacheId']) f[k].value = p[k];
     for (const k of RULES) f[k].value = p.rules[k].join(', ');
-    f.respectPause.checked = p.respectPause;
   }
   $('#accountsCard').hidden = !p;
   $('#deleteProfile').hidden = !p;
@@ -284,7 +283,6 @@ $('#profileForm').onsubmit = guard(async e => {
   if (!profileId) return toast('Сначала создайте конфигурацию кнопкой «+ Новая»', true);
   const f = e.target;
   await api('/profiles/' + profileId, 'PUT', {name: f.elements.namedItem('name').value, pool: f.pool.value.trim(), cacheId: f.cacheId.value.trim(),
-    respectPause: f.respectPause.checked,
     rules: Object.fromEntries(RULES.map(k => [k, list(f[k].value)]))});
   await load(); toast('Конфигурация сохранена');
 });

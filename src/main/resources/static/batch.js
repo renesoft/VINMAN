@@ -30,6 +30,8 @@ function btPerf(p) {
   $('#btPerf').innerHTML = [['Запись в базу, среднее', btTime(p.writeAvgMs)], ['Запись, последняя / макс.', `${btTime(p.writeLastMs)} / ${btTime(p.writeMaxMs)}`],
     ['Выборка VIN из базы', btTime(p.selectMs)], ['Ответ API, среднее', btTime(p.apiAvgMs)],
     ['Доля базы', btPercent(p.dbShare)], ['Загрузка записи', btPercent(p.writerLoad)],
+    ['База выдержит в сутки', btShort(p.dbDay)], ['Скорость упирается в', p.bottleneck || '—'],
+    ['Откатов на обычную запись', p.fallbacks],
     ['Технически в час', btShort(p.techHour)], ['Технически в сутки', btShort(p.techDay)],
     ['С лимитами в час', btShort(capped(p.techHour, p.limitHour))], ['С лимитами в сутки', btShort(capped(p.techDay, p.limitDay))]]
     .map(([k, v]) => `<div class="stat"><span>${k}</span><b>${esc(v)}</b></div>`).join('');
@@ -45,7 +47,7 @@ function btShow(s) {
   $('#btPause').hidden = s.state !== 'running';
   $('#btResume').hidden = s.state !== 'paused';
   $('#btAbort').hidden = !active || s.state === 'stopping';
-  for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btLoop']) $('#' + id).disabled = active;
+  for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btFast', 'btLoop']) $('#' + id).disabled = active;
   if (!active) $('#btThreads').disabled = $('#btAll').checked;
   $('#next').disabled = !profileId || active;
   btLogins(s.logins);
@@ -74,7 +76,7 @@ async function btStart(threads) {
   $('#btSingle').disabled = $('#btMulti').disabled = true;
   try {
     btShow(await api(`/profiles/${profileId}/batch`, 'POST', {threads, delaySeconds: +$('#btDelay').value,
-      rampMillis: Math.round(+$('#btRamp').value), continuous: $('#btLoop').checked, writeDb}));
+      rampMillis: Math.round(+$('#btRamp').value), continuous: $('#btLoop').checked, writeDb, fastDb: $('#btFast').checked}));
   } finally { $('#btSingle').disabled = $('#btMulti').disabled = false; }
 }
 

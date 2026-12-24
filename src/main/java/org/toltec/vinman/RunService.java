@@ -56,7 +56,7 @@ public class RunService {
             if (!a.enabled) skipped.add(label + ": выключен");
             else if (!ScheduleSupport.isWorkingTime(a, now)) skipped.add(label + ": нерабочее время (" + a.workFrom + "–" + a.workTo + ")");
             else if (ScheduleSupport.limitReached(a, u.used)) skipped.add(label + ": часовой лимит исчерпан (" + u.used + "/" + a.hourlyLimit + ")");
-            else if (p.respectPause && a.hourlyLimit > 0 && u.useAfter > epoch) skipped.add(label + ": пауза до " + time(u.useAfter));
+            else if (a.hourlyLimit > 0 && u.useAfter > epoch) skipped.add(label + ": пауза до " + time(u.useAfter));
             else candidates.add(new Candidate(a, u));
         }
         if (candidates.isEmpty()) {
@@ -123,7 +123,7 @@ public class RunService {
                 long interval = ScheduleSupport.intervalSeconds(a);
                 u.used++;
                 u.lastUsed = epoch;
-                u.useAfter = epoch + Math.round(interval * ThreadLocalRandom.current().nextDouble(0.8, 1.2));
+                u.useAfter = epoch + Math.round(interval * ThreadLocalRandom.current().nextDouble(1.0, 1.05)); // не раньше, чем 1 час / лимит
                 store.save();
 
                 Long accountId = accountRow == null ? null : ((Number) accountRow.get("account_id")).longValue();

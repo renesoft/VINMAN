@@ -14,6 +14,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 
 /**
  * Единственный класс, который изменяет базу.
@@ -38,8 +40,19 @@ public class DbWriter {
                       String where, List<Object> whereArgs) {
     }
 
-    record Plan(ApiCaller.Issued info, List<Op> ops) {
+    record Plan(ApiCaller.Issued info, List<Op> ops, Fast fast) {
     }
+
+    /** Итог запроса для быстрой записи: то же конечное состояние, что и после всех ops. */
+    record Fast(String outcome, int result, String note, String body, String dump, long now, long accountUseAfter) {
+    }
+
+    private record Session(String key, Connection connection) {
+    }
+
+    /** Постоянные соединения и номера суточных записей account для быстрой записи. */
+    private final ConcurrentLinkedDeque<Session> sessions = new ConcurrentLinkedDeque<>();
+    private final Map<String, Object> accountIds = new ConcurrentHashMap<>();
 
     /** Ошибка на commit: неизвестно, записано или нет, поэтому повторять нельзя. */
     static final class CommitUnknownException extends SQLException {
@@ -158,12 +171,14 @@ public class DbWriter {
             default -> ops.add(counter("error", "AccountPool::markError"));
         }
 
-        return new Plan(i, List.copyOf(ops));
+        boolean denied = outcome.equals("401") || outcome.equals("402") || outcome.equals("403");
+        return new Plan(i, List.copyOf(ops),
+                new Fast(outcome, result, note, body, dump, now, denied ? now + delay : i.useAfter()));
     }
 
     /** VIN уже есть в кэше или в бане: удалить только его строку из очереди. */
     void removeFromQueue(ApiCaller.Issued i) throws SQLException {
-        execute(new Plan(i, List.of(queue(i, Kind.DELETE, "Удалить VIN из очереди", "VinQueue::remove", ""))));
+        execute(new Plan(i, List.of(queue(i, Kind.DELETE, "Удалить VIN из очереди", "VinQueue::remove", "")), null));
     }
 
     private static Op account(String title, String source, String set, Object... args) {
@@ -238,6 +253,148 @@ public class DbWriter {
             }
         }
         log.info("Изменения для VIN {} внесены, операций: {}", plan.info().vin(), plan.ops().size());
+    }
+
+    // ---- быстрая запись ----
+
+    /**
+     * Постоянное соединение, все изменения одним пакетом, commit без ожидания диска.
+     * При любой ошибке до commit транзакция отменяется и план выполняется обычным способом.
+     *
+     * @return false, если пришлось писать обычным способом
+     */
+    boolean executeFast(Plan plan) throws SQLException {
+        if (plan.fast() == null) {
+            execute(plan);
+            return true;
+        }
+        try {
+            synchronized (locks[Math.floorMod((plan.info().pool() + "|" + plan.info().account()).hashCode(), locks.length)]) {
+                fast(plan);
+            }
+            return true;
+        } catch (CommitUnknownException e) {
+            throw e;
+        } catch (SQLException | RuntimeException e) {
+            log.warn("VIN {}: быстрая запись не прошла, пишем обычным способом", plan.info().vin(), e);
+            execute(plan);
+            return false;
+        }
+    }
+
+    private void fast(Plan plan) throws SQLException {
+        ApiCaller.Issued i = plan.info();
+        Model.Db config;
+        synchronized (store) {
+            config = store.data().settings.db;
+        }
+        if (!DbService.identity(config).equals(i.database())) {
+            throw new SQLException("Настройки базы изменились после получения VIN");
+        }
+        Session session = session(config);
+        String accountKey = i.database() + "|" + i.pool() + "|" + i.account();
+        boolean commitStarted = false;
+        boolean reusable = false;
+        try {
+            Connection c = session.connection();
+            Object accountId = accountIds.get(accountKey);
+            if (accountId == null) {
+                Map<Ref, Object> refs = new LinkedHashMap<>();
+                run(c, plan.ops().get(0), refs); // найти или завести запись account
+                accountId = refs.get(Ref.ACCOUNT_ID);
+            }
+            pipeline(c, i, plan.fast(), accountId);
+            commitStarted = true;
+            c.commit();
+            reusable = true;
+            accountIds.put(accountKey, accountId);
+        } catch (SQLException | RuntimeException e) {
+            accountIds.remove(accountKey);
+            if (commitStarted) {
+                throw new CommitUnknownException("Ошибка при commit, результат неизвестен - проверьте базу. " + e.getMessage(), e);
+            }
+            throw e;
+        } finally {
+            if (reusable) sessions.push(session);
+            else close(session); // незавершённую транзакцию сервер отменит
+        }
+    }
+
+    /** Все запросы уходят на сервер за один проход по сети. */
+    private static void pipeline(Connection c, ApiCaller.Issued i, Fast f, Object accountId) throws SQLException {
+        String column = switch (f.outcome()) {
+            case "ok" -> "success";
+            case "404", "406" -> "not_found";
+            case "401", "402", "403" -> "access_denied";
+            default -> "error";
+        };
+        StringBuilder sql = new StringBuilder("UPDATE account SET last_used = ?, use_after = ?, used_amount = used_amount + 1, ")
+                .append(column).append(" = ").append(column).append(" + 1 WHERE account_id = ? AND date = current_date");
+        List<Object> args = new ArrayList<>(List.of(f.now(), f.accountUseAfter(), accountId));
+
+        boolean remove = f.outcome().equals("ok") || f.outcome().equals("404") || f.outcome().equals("406");
+        sql.append(remove ? "; DELETE FROM vin_queue"
+                : "; UPDATE vin_queue SET try_count = try_count + 1, try_after = now() + interval '300 second'");
+        sql.append(" WHERE vin_queue_id = ? AND vin = ? AND cache_id = ?");
+        args.addAll(List.of(i.queueId(), i.vin(), i.cacheId()));
+
+        sql.append("; INSERT INTO parse_log(vin, catalog, account_name, account_pool, result, note, finished, dump) "
+                + "VALUES (?, ?, ?, ?, ?, ?, now(), ?)");
+        args.addAll(List.of(i.vin(), i.catalog(), i.account(), i.pool(), f.result(), f.note(), f.dump()));
+
+        String source = i.account() + "@" + i.pool();
+        if (f.outcome().equals("ok")) {
+            sql.append("; INSERT INTO vin_cache(cache_id, vin, data, format, source) SELECT ?, ?, ?, ?, ? "
+                    + "WHERE NOT EXISTS (SELECT 1 FROM vin_cache WHERE cache_id = ? AND vin = ?)");
+            args.addAll(List.of(i.cacheId(), i.vin(), f.body(), FORMAT, source, i.cacheId(), i.vin()));
+        } else if (f.outcome().equals("404")) {
+            sql.append("; INSERT INTO vin_ban(catalog, brand, vin, cache_id, source) SELECT ?, ?, ?, ?, ? "
+                    + "WHERE NOT EXISTS (SELECT 1 FROM vin_ban WHERE cache_id = ? AND vin = ?)");
+            args.addAll(List.of(i.catalog(), i.brand(), i.vin(), i.cacheId(), source, i.cacheId(), i.vin()));
+        }
+
+        try (PreparedStatement s = statement(c, sql.toString(), args, Map.of())) {
+            s.execute();
+            // account, vin_queue и parse_log: ровно по одной строке
+            for (int n = 0; n < 3; n++) {
+                if (n > 0) s.getMoreResults();
+                int count = s.getUpdateCount();
+                if (count != 1) throw new SQLException("Запрос " + (n + 1) + ": затронуто строк " + count + " вместо 1");
+            }
+            if (s.getMoreResults() || s.getUpdateCount() > 1) throw new SQLException("Неожиданный результат вставки");
+        }
+    }
+
+    private Session session(Model.Db config) throws SQLException {
+        String key = DbService.identity(config) + "|" + config.user + "|" + config.password;
+        for (Session s; (s = sessions.poll()) != null; ) {
+            if (s.key().equals(key)) return s;
+            close(s);
+        }
+        Connection c = db.openForWrite(config);
+        try (Statement s = c.createStatement()) {
+            s.execute("SET synchronous_commit = off");
+            s.execute("SET lock_timeout = '10s'");
+            s.execute("SET statement_timeout = '30s'");
+            c.commit();
+        } catch (SQLException e) {
+            c.close();
+            throw e;
+        }
+        return new Session(key, c);
+    }
+
+    void closeSessions() {
+        for (Session s; (s = sessions.poll()) != null; ) close(s);
+        accountIds.clear();
+    }
+
+    private static void close(Session s) {
+        try {
+            s.connection().close();
+        } catch (SQLException e) {
+            log.debug("Соединение не закрылось", e);
+        }
     }
 
     private void run(Connection c, Op op, Map<Ref, Object> refs) throws SQLException {

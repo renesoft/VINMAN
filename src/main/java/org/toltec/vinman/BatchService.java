@@ -58,10 +58,12 @@ public class BatchService {
         /** Принудительная пауза потока после ответа, сек. */
         public double delaySeconds;
         /** Пауза между соседними отправками, мс (плавный разгон). */
-        public int rampMillis = 50;
+        public int rampMillis = 10;
         /** Брать следующие пачки, пока в очереди есть VIN. */
         public boolean continuous;
         public boolean writeDb = true;
+        /** Быстрая запись: постоянные соединения и один пакет запросов на результат. */
+        public boolean fastDb;
     }
 
     public record Status(String state, String message, String profileId, int threads, int accounts, int accountsOff,
@@ -84,7 +86,7 @@ public class BatchService {
      */
     public record Perf(long writes, double writeAvgMs, double writeMaxMs, double writeLastMs, double selectMs,
                        double apiAvgMs, double dbShare, double writerLoad, long techHour, long techDay,
-                       long limitHour, long limitDay) {
+                       long limitHour, long limitDay, long dbDay, String bottleneck, long fallbacks) {
     }
 
     private final Store store;
@@ -207,6 +209,8 @@ public class BatchService {
         int dbFails;
         long sent, ok, notFound, denied, errors, skipped, written;
         long nextSend, lastSelect, lastSave;
+        int lastAdded;
+        final LongAdder fallbacks = new LongAdder();
         boolean loaded;
         boolean exhausted;
         boolean dirty;
@@ -248,7 +252,7 @@ public class BatchService {
                     Model.Rules r = a.rules;
                     acc.ruleKey = r.allowWmi + "|" + r.denyWmi + "|" + r.allowBrand + "|" + r.denyBrand;
                     Model.Usage u = run.usage(a, ZonedDateTime.now());
-                    if (profile.respectPause && a.hourlyLimit > 0) acc.readyAt = u.useAfter * 1000;
+                    if (a.hourlyLimit > 0) acc.readyAt = u.useAfter * 1000;
                     accounts.add(acc);
                 }
             }
@@ -277,6 +281,7 @@ public class BatchService {
                 Thread.currentThread().interrupt();
             } finally {
                 writers.shutdown();
+                writer.closeSessions();
                 save(true);
                 publish();
             }
@@ -304,8 +309,8 @@ public class BatchService {
             }
             if (paused) return;
 
-            // не чаще раза в 5 секунд, чтобы ожидание не превращалось в поток запросов к базе
-            if (System.currentTimeMillis() - lastSelect > 5000
+            // пока выборка даёт VIN - почти сразу, впустую - не чаще раза в 5 секунд
+            if (System.currentTimeMillis() - lastSelect > (lastAdded > 0 ? 200 : 5000)
                     && (!loaded || opt.continuous && queue.size() < threads)) {
                 select();
                 if (paused || done) return;
@@ -384,7 +389,7 @@ public class BatchService {
                     continue;
                 }
                 send(acc, vin, time);
-                if (opt.rampMillis > 0) nextSend = now + opt.rampMillis;
+                if (opt.rampMillis > 0) nextSend = Math.max(nextSend + opt.rampMillis, now - 100);
             }
             if (!queue.isEmpty() && inFlight == 0) message = "Ожидание свободных аккаунтов или задержки";
             else message = "Работает";
@@ -433,11 +438,11 @@ public class BatchService {
                 u.used++;
                 u.lastUsed = epoch;
                 u.useAfter = epoch + Math.round(ScheduleSupport.intervalSeconds(acc.a)
-                        * ThreadLocalRandom.current().nextDouble(0.8, 1.2));
+                        * ThreadLocalRandom.current().nextDouble(1.0, 1.05)); // не раньше, чем 1 час / лимит
                 useAfter = u.useAfter;
             }
             dirty = true;
-            if (profile.respectPause) acc.readyAt = useAfter * 1000;
+            if (acc.a.hourlyLimit > 0) acc.readyAt = useAfter * 1000;
             ApiCaller.Issued info = new ApiCaller.Issued(v.vin(), v.catalog(), acc.key, acc.a.proxy, v.brand(),
                     profile.cacheId, profile.pool, v.queueId(), RunService.maxUsage(acc.a), useAfter, database);
             Job job = new Job(acc, v, info, System.nanoTime());
@@ -457,6 +462,7 @@ public class BatchService {
             } catch (RuntimeException e) {
                 log.error("Не удалось отправить запрос для VIN {}", v.vin(), e);
                 release(job);
+                acc.readyAt = 0;
                 queue.addFirst(v);
                 sent--;
                 pause("Не удалось отправить запрос, проверьте настройки API: " + e.getMessage());
@@ -492,7 +498,8 @@ public class BatchService {
                 try {
                     if (attempt > 0) Thread.sleep(2000L * attempt);
                     long from = System.nanoTime();
-                    writer.execute(plan);
+                    if (!opt.fastDb) writer.execute(plan);
+                    else if (!writer.executeFast(plan)) fallbacks.increment();
                     long spent = System.nanoTime() - from;
                     writeNanos.add(spent);
                     writeCount.increment();
@@ -549,6 +556,7 @@ public class BatchService {
                 synchronized (store) {
                     Model.Usage u = run.usage(acc.a, ZonedDateTime.now());
                     if (u.used > 0) u.used--;
+                    u.useAfter = 0; // запроса не было - паузы по лимиту тоже
                 }
                 sent--;
                 queue.addFirst(job.vin());
@@ -596,6 +604,7 @@ public class BatchService {
 
         private void select() {
             lastSelect = System.currentTimeMillis();
+            lastAdded = 0;
             ZonedDateTime time = ZonedDateTime.now();
             try (Connection c = db.open(settings.db)) {
                 if (!loaded) loadPauses(c);
@@ -638,6 +647,7 @@ public class BatchService {
                     } // без подходящего аккаунта VIN остаётся в held и больше не выбирается
                 }
                 loaded = true;
+                lastAdded = added;
                 exhausted = fresh.isEmpty();
                 if (added > 0) event("Выбрано из очереди VIN: " + added);
             } catch (SQLException e) {
@@ -781,13 +791,21 @@ public class BatchService {
             double share = -1;
             double load = -1;
             double rate = -1; // запросов в секунду
+            String bottleneck = "";
             if (cycleCount > 0) {
                 double cycle = cycleNanos / 1e9 / cycleCount;
                 if (writeAvg >= 0) share = Math.min(100, writeAvg / 10 / cycle);
                 long alive = accounts.stream().filter(a -> !a.off).count();
                 rate = Math.min(threads, alive) / Math.max(0.001, cycle + opt.delaySeconds);
-                if (opt.rampMillis > 0) rate = Math.min(rate, 1000.0 / opt.rampMillis);
-                if (writeAvg > 0) rate = Math.min(rate, WRITERS * 1000.0 / writeAvg);
+                bottleneck = threads < alive ? "число потоков и время ответа" : "число аккаунтов и время ответа";
+                if (opt.rampMillis > 0 && 1000.0 / opt.rampMillis < rate) {
+                    rate = 1000.0 / opt.rampMillis;
+                    bottleneck = "пауза между отправками";
+                }
+                if (writeAvg > 0 && WRITERS * 1000.0 / writeAvg < rate) {
+                    rate = WRITERS * 1000.0 / writeAvg;
+                    bottleneck = "запись в базу";
+                }
             }
             if (writes > 0 && activeNanos > 0) {
                 load = Math.min(100, 100.0 * writeNanos.sum() / ((double) activeNanos * WRITERS));
@@ -812,7 +830,8 @@ public class BatchService {
             return new Perf(writes, writeAvg, writes == 0 ? -1 : writeMax.get() / 1e6,
                     writes == 0 ? -1 : writeLast / 1e6, selectNanos == 0 ? -1 : selectNanos / 1e6, apiAvg, share, load,
                     rate < 0 ? -1 : Math.round(rate * 3600), rate < 0 ? -1 : Math.round(rate * 86400),
-                    freeHour ? -1 : limitHour, freeDay ? -1 : limitDay);
+                    freeHour ? -1 : limitHour, freeDay ? -1 : limitDay,
+                    writeAvg > 0 ? Math.round(WRITERS * 86_400_000.0 / writeAvg) : -1, bottleneck, fallbacks.sum());
         }
 
         // ---- служебное ----
