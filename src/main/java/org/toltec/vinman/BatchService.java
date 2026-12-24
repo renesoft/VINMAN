@@ -30,6 +30,8 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAccumulator;
+import java.util.concurrent.atomic.LongAdder;
 
 /**
  * Пакетная обработка в один или много потоков.
@@ -65,15 +67,24 @@ public class BatchService {
     public record Status(String state, String message, String profileId, int threads, int accounts, int accountsOff,
                          int queued, int inFlight, int writing, int unwritten, long sent, long ok, long notFound,
                          long denied, long errors, long skipped, long written, List<String> events,
-                         List<LoginStat> logins) {
+                         List<LoginStat> logins, Perf perf) {
         static Status idle() {
-            return new Status("idle", "", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, List.of(), List.of());
+            return new Status("idle", "", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, List.of(), List.of(), null);
         }
     }
 
     /** Сводка по одному login. Лимит -1 = без ограничения. */
     public record LoginStat(String login, int accounts, long hourUsed, long hourLimit, long dayUsed, long dayLimit,
                             long ok, long notFound, long errors, int inFlight, String status) {
+    }
+
+    /**
+     * Замеры и прогноз. -1: ещё нет данных (для лимитов - без ограничения).
+     * dbShare - доля записи в базу в полном времени запроса, writerLoad - загрузка потоков записи, %.
+     */
+    public record Perf(long writes, double writeAvgMs, double writeMaxMs, double writeLastMs, double selectMs,
+                       double apiAvgMs, double dbShare, double writerLoad, long techHour, long techDay,
+                       long limitHour, long limitDay) {
     }
 
     private final Store store;
@@ -155,7 +166,7 @@ public class BatchService {
     private record Vin(long queueId, String vin, String brand, String catalog) {
     }
 
-    private record Job(Acc acc, Vin vin, ApiCaller.Issued info) {
+    private record Job(Acc acc, Vin vin, ApiCaller.Issued info, long sentAt) {
     }
 
     private record Unwritten(String vin, DbWriter.Plan plan) {
@@ -203,6 +214,17 @@ public class BatchService {
         LocalDate day = LocalDate.now();
         List<LoginStat> logins = List.of();
         long lastStats;
+        Perf perf;
+        // замеры, нс; пишутся из потоков записи и HTTP
+        final LongAdder writeNanos = new LongAdder();
+        final LongAdder writeCount = new LongAdder();
+        final LongAccumulator writeMax = new LongAccumulator(Math::max, 0);
+        final LongAdder apiNanos = new LongAdder();
+        final LongAdder apiCount = new LongAdder();
+        volatile long writeLast;
+        // только диспетчер
+        long cycleNanos, cycleCount, activeNanos, selectNanos;
+        long lastTick = System.nanoTime();
 
         Run(String profileId, Options opt) {
             this.opt = opt;
@@ -262,6 +284,9 @@ public class BatchService {
 
         private void step() throws InterruptedException {
             long wait = 200;
+            long tick = System.nanoTime();
+            if (!paused) activeNanos += tick - lastTick; // время на паузе не считается
+            lastTick = tick;
             long now = System.currentTimeMillis();
             if (!paused && !abort && nextSend > now) wait = Math.max(1, Math.min(wait, nextSend - now));
             Runnable event = events.poll(wait, TimeUnit.MILLISECONDS);
@@ -415,13 +440,17 @@ public class BatchService {
             if (profile.respectPause) acc.readyAt = useAfter * 1000;
             ApiCaller.Issued info = new ApiCaller.Issued(v.vin(), v.catalog(), acc.key, acc.a.proxy, v.brand(),
                     profile.cacheId, profile.pool, v.queueId(), RunService.maxUsage(acc.a), useAfter, database);
-            Job job = new Job(acc, v, info);
+            Job job = new Job(acc, v, info, System.nanoTime());
             free.poll();
             acc.busy = true;
             inFlight++;
             sent++;
             try {
                 api.callAsync(run.apiUrl(settings.api, acc.a, v.vin()), info).whenComplete((d, error) -> {
+                    if (error == null && !d.apiDown()) {
+                        apiNanos.add(System.nanoTime() - job.sentAt());
+                        apiCount.increment();
+                    }
                     writing.incrementAndGet();
                     writers.execute(() -> process(job, d, error));
                 });
@@ -462,7 +491,13 @@ public class BatchService {
             for (int attempt = 0; attempt < 3; attempt++) {
                 try {
                     if (attempt > 0) Thread.sleep(2000L * attempt);
+                    long from = System.nanoTime();
                     writer.execute(plan);
+                    long spent = System.nanoTime() - from;
+                    writeNanos.add(spent);
+                    writeCount.increment();
+                    writeMax.accumulate(spent);
+                    writeLast = spent;
                     return null;
                 } catch (DbWriter.CommitUnknownException e) {
                     log.error("VIN {}: результат записи неизвестен", vin, e);
@@ -522,6 +557,8 @@ public class BatchService {
                 return;
             }
             apiDown = 0;
+            cycleNanos += System.nanoTime() - job.sentAt(); // поток занят: ответ API + очередь и запись в базу
+            cycleCount++;
             newDay();
             acc.dayUsed++;
             switch (d.result().outcome()) {
@@ -577,7 +614,9 @@ public class BatchService {
                 }
                 int target = 2 * rules.size();
                 if (queue.size() >= target) return;
+                long from = System.nanoTime();
                 List<Map<String, Object>> rows = db.all(c, run.queueSql(profile, rules, target + held.size()));
+                selectNanos = System.nanoTime() - from;
                 List<Vin> fresh = new ArrayList<>();
                 for (Map<String, Object> row : rows) {
                     if (queue.size() + fresh.size() >= target) break;
@@ -732,6 +771,50 @@ public class BatchService {
             return row.get(column) instanceof Number n ? n.longValue() : 0;
         }
 
+        // ---- замеры и прогноз ----
+
+        private Perf measure() {
+            long writes = writeCount.sum();
+            long responses = apiCount.sum();
+            double writeAvg = writes == 0 ? -1 : writeNanos.sum() / 1e6 / writes;
+            double apiAvg = responses == 0 ? -1 : apiNanos.sum() / 1e6 / responses;
+            double share = -1;
+            double load = -1;
+            double rate = -1; // запросов в секунду
+            if (cycleCount > 0) {
+                double cycle = cycleNanos / 1e9 / cycleCount;
+                if (writeAvg >= 0) share = Math.min(100, writeAvg / 10 / cycle);
+                long alive = accounts.stream().filter(a -> !a.off).count();
+                rate = Math.min(threads, alive) / Math.max(0.001, cycle + opt.delaySeconds);
+                if (opt.rampMillis > 0) rate = Math.min(rate, 1000.0 / opt.rampMillis);
+                if (writeAvg > 0) rate = Math.min(rate, WRITERS * 1000.0 / writeAvg);
+            }
+            if (writes > 0 && activeNanos > 0) {
+                load = Math.min(100, 100.0 * writeNanos.sum() / ((double) activeNanos * WRITERS));
+            }
+
+            long limitHour = 0;
+            long limitDay = 0;
+            boolean freeHour = false;
+            boolean freeDay = false;
+            ZonedDateTime time = ZonedDateTime.now();
+            for (Acc acc : accounts) {
+                if (acc.off) continue;
+                if (ScheduleSupport.isWorkingTime(acc.a, time)) {
+                    if (acc.a.hourlyLimit <= 0) freeHour = true;
+                    else limitHour += acc.a.hourlyLimit;
+                }
+                if (acc.a.workDays.contains(time.getDayOfWeek().getValue())) {
+                    if (acc.a.hourlyLimit <= 0) freeDay = true;
+                    else limitDay += RunService.maxUsage(acc.a);
+                }
+            }
+            return new Perf(writes, writeAvg, writes == 0 ? -1 : writeMax.get() / 1e6,
+                    writes == 0 ? -1 : writeLast / 1e6, selectNanos == 0 ? -1 : selectNanos / 1e6, apiAvg, share, load,
+                    rate < 0 ? -1 : Math.round(rate * 3600), rate < 0 ? -1 : Math.round(rate * 86400),
+                    freeHour ? -1 : limitHour, freeDay ? -1 : limitDay);
+        }
+
         // ---- служебное ----
 
         /** vinman.json большой: сохраняется не на каждый запрос, а раз в 5 секунд. */
@@ -757,10 +840,11 @@ public class BatchService {
             if (done || System.currentTimeMillis() - lastStats >= 1000) {
                 lastStats = System.currentTimeMillis();
                 logins = loginStats();
+                perf = measure();
             }
             status = new Status(state, message, profile.id, threads, accounts.size(),
                     (int) accounts.stream().filter(a -> a.off).count(), queue.size(), inFlight, writing.get(),
-                    unwritten.size(), sent, ok, notFound, denied, errors, skipped, written, List.copyOf(lines), logins);
+                    unwritten.size(), sent, ok, notFound, denied, errors, skipped, written, List.copyOf(lines), logins, perf);
         }
     }
 }

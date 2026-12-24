@@ -13,6 +13,28 @@ function btLogins(items) {
   }).join('');
 }
 
+// 950, 12.5k, 3.2M
+function btShort(n) {
+  if (n < 0) return '—';
+  if (n >= 999950) return +(n / 1e6).toFixed(1) + 'M';
+  return n >= 1000 ? +(n / 1e3).toFixed(1) + 'k' : String(Math.round(n));
+}
+const btTime = ms => ms < 0 ? '—' : ms >= 1000 ? (ms / 1000).toFixed(1) + ' сек' : ms.toFixed(ms < 10 ? 1 : 0) + ' мс';
+const btPercent = v => v < 0 ? '—' : v > 0 && v < 0.1 ? '<0.1%' : v.toFixed(1) + '%';
+
+function btPerf(p) {
+  $('#btPerfBox').hidden = !p;
+  if (!p) return;
+  // прогноз с учётом лимитов: меньшее из скорости и лимита (-1 у лимита - без ограничения)
+  const capped = (speed, limit) => speed < 0 || limit < 0 ? speed : Math.min(speed, limit);
+  $('#btPerf').innerHTML = [['Запись в базу, среднее', btTime(p.writeAvgMs)], ['Запись, последняя / макс.', `${btTime(p.writeLastMs)} / ${btTime(p.writeMaxMs)}`],
+    ['Выборка VIN из базы', btTime(p.selectMs)], ['Ответ API, среднее', btTime(p.apiAvgMs)],
+    ['Доля базы', btPercent(p.dbShare)], ['Загрузка записи', btPercent(p.writerLoad)],
+    ['Технически в час', btShort(p.techHour)], ['Технически в сутки', btShort(p.techDay)],
+    ['С лимитами в час', btShort(capped(p.techHour, p.limitHour))], ['С лимитами в сутки', btShort(capped(p.techDay, p.limitDay))]]
+    .map(([k, v]) => `<div class="stat"><span>${k}</span><b>${esc(v)}</b></div>`).join('');
+}
+
 function btShow(s) {
   const active = ['running', 'paused', 'stopping'].includes(s.state);
   const ended = batchActive && !active;
@@ -27,6 +49,7 @@ function btShow(s) {
   if (!active) $('#btThreads').disabled = $('#btAll').checked;
   $('#next').disabled = !profileId || active;
   btLogins(s.logins);
+  btPerf(s.perf);
   if (s.state === 'idle') return;
   const name = state?.profiles.find(p => p.profile.id === s.profileId)?.profile.name ?? '';
   $('#btMessage').hidden = false;

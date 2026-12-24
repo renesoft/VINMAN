@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VINMAN</title>
-<link rel="stylesheet" href="app.css?v=401.2">
+<link rel="stylesheet" href="app.css?v=401.3">
 </head>
 <body>
 <aside>
@@ -48,6 +48,12 @@
         ответы на уже отправленные запросы принимаются и записываются.</p>
       <div class="notice" id="btMessage" hidden></div>
       <div class="stats" id="btStats"></div>
+      <div id="btPerfBox" hidden>
+        <h2>Производительность</h2>
+        <div class="stats" id="btPerf"></div>
+        <p class="muted small">«Доля базы» — сколько из полного времени запроса занимает запись результата. «Загрузка записи» — насколько заняты
+          потоки записи за время работы без пауз. «Технически» — прогноз по замеренной скорости; «с лимитами» — не больше лимитов аккаунтов.</p>
+      </div>
       <details id="btLogBox" hidden><summary>События (последние 100)</summary><pre class="code wrap" id="btLog"></pre></details>
     </div>
     <div class="card" id="btLoginCard" hidden>
@@ -241,8 +247,8 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=401.2"></script>
-<script src="proxy.js?v=401.2"></script>
-<script src="batch.js?v=401.2"></script>
+<script src="app.js?v=401.3"></script>
+<script src="proxy.js?v=401.3"></script>
+<script src="batch.js?v=401.3"></script>
 </body>
 </html>
