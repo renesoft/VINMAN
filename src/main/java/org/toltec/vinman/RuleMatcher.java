@@ -39,14 +39,14 @@ public final class RuleMatcher {
         List<String> parts = new ArrayList<>();
         if (!r.allowWmi.isEmpty()) parts.add("(" + wmiSql(r.allowWmi) + ")");
         if (!r.denyWmi.isEmpty()) parts.add("not (" + wmiSql(r.denyWmi) + ")");
-        if (!r.allowBrand.isEmpty()) parts.add("lower(brand) in (" + brandList(r.allowBrand) + ")");
-        if (!r.denyBrand.isEmpty()) parts.add("lower(brand) not in (" + brandList(r.denyBrand) + ")");
+        if (!r.allowBrand.isEmpty()) parts.add("lower(trim(coalesce(brand, ''))) in (" + brandList(r.allowBrand) + ")");
+        if (!r.denyBrand.isEmpty()) parts.add("lower(trim(coalesce(brand, ''))) not in (" + brandList(r.denyBrand) + ")");
         return parts.isEmpty() ? null : String.join(" and ", parts);
     }
 
     private static String wmiSql(List<String> patterns) {
         return String.join(" or ", patterns.stream()
-                .map(p -> "substr(vin, 1, 3) like " + Sql.quote(p.toUpperCase(Locale.ROOT).replace('?', '_') + "%"))
+                .map(p -> "upper(substr(vin, 1, 3)) like " + Sql.quote(p.toUpperCase(Locale.ROOT).replace('?', '_') + "%"))
                 .toList());
     }
 

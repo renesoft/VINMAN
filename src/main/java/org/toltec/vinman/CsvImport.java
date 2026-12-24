@@ -54,20 +54,29 @@ public final class CsvImport {
                 a.login = login;
                 a.accountName = name;
             }
+            // сначала разбор всех значений: строка с ошибкой не должна менять аккаунт
+            Integer hourly = null;
+            Integer daily = null;
+            String from = null;
+            String to = null;
             try {
                 String limit = row.getOrDefault("hourly_limit", "");
-                if (!limit.isEmpty()) a.hourlyLimit = Math.max(0, Integer.parseInt(limit));
-                String from = row.getOrDefault("work_from", "");
-                String to = row.getOrDefault("work_to", "");
-                if (!from.isEmpty()) a.workFrom = java.time.LocalTime.parse(from).toString();
-                if (!to.isEmpty()) a.workTo = java.time.LocalTime.parse(to).toString();
-                String daily = row.getOrDefault("daily_limit", ""); // CSV старого формата
-                if (limit.isEmpty() && !daily.isEmpty()) ScheduleSupport.migrateDailyLimit(a, Integer.parseInt(daily));
+                if (!limit.isEmpty()) hourly = Math.max(0, Integer.parseInt(limit));
+                String value = row.getOrDefault("work_from", "");
+                if (!value.isEmpty()) from = java.time.LocalTime.parse(value).toString();
+                value = row.getOrDefault("work_to", "");
+                if (!value.isEmpty()) to = java.time.LocalTime.parse(value).toString();
+                value = row.getOrDefault("daily_limit", ""); // CSV старого формата
+                if (limit.isEmpty() && !value.isEmpty()) daily = Integer.parseInt(value);
             } catch (RuntimeException e) {
                 log.warn("Импорт CSV: ошибка в строке {}", i + 1, e);
                 errors.add("Строка " + (i + 1) + ": неверный лимит или время (формат 08:00)");
                 continue;
             }
+            if (hourly != null) a.hourlyLimit = hourly;
+            if (from != null) a.workFrom = from;
+            if (to != null) a.workTo = to;
+            if (daily != null) ScheduleSupport.migrateDailyLimit(a, daily);
             a.password = row.get("password");
             if (row.containsKey("proxy")) a.proxy = row.get("proxy");
             if (row.containsKey("postfix")) a.postfix = row.get("postfix");

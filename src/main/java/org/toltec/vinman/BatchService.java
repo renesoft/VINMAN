@@ -131,7 +131,12 @@ public class BatchService {
         Run r = current;
         if (r == null || !r.thread.isAlive()) throw new IllegalArgumentException("Обработка не запущена");
         switch (action) {
-            case "pause" -> r.paused = true;
+            case "pause" -> {
+                r.paused = true;
+                r.events.add(() -> {
+                    if (r.paused) r.message = "Остановлено пользователем";
+                });
+            }
             case "resume" -> r.events.add(r::resume);
             case "abort" -> r.abort = true;
             default -> throw new IllegalArgumentException("Неизвестная команда");
@@ -343,6 +348,7 @@ public class BatchService {
             apiDown = 0;
             dbFails = 0;
             exhausted = false;
+            message = "Работает";
             event("Продолжаем");
             List<Unwritten> again = new ArrayList<>(unwritten);
             unwritten.clear();
@@ -391,8 +397,9 @@ public class BatchService {
                 send(acc, vin, time);
                 if (opt.rampMillis > 0) nextSend = Math.max(nextSend + opt.rampMillis, now - 100);
             }
+            if (paused) return; // не затирать причину паузы
             if (!queue.isEmpty() && inFlight == 0) message = "Ожидание свободных аккаунтов или задержки";
-            else message = "Работает";
+            else if (inFlight > 0) message = "Работает";
         }
 
         /** График, часовой и дневной лимит. Вызывать под блокировкой store. */
@@ -462,6 +469,11 @@ public class BatchService {
             } catch (RuntimeException e) {
                 log.error("Не удалось отправить запрос для VIN {}", v.vin(), e);
                 release(job);
+                synchronized (store) { // запроса не было: лимит возвращается
+                    Model.Usage u = run.usage(acc.a, ZonedDateTime.now());
+                    if (u.used > 0) u.used--;
+                    u.useAfter = 0;
+                }
                 acc.readyAt = 0;
                 queue.addFirst(v);
                 sent--;

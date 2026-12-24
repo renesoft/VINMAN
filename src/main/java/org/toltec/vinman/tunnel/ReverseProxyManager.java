@@ -52,6 +52,8 @@ public class ReverseProxyManager {
                 tunnelServer = new TunnelServer(properties.getServer());
                 tunnelServer.start();
             } catch (IOException e) {
+                tunnelServer.stop(); // освободить уже занятый порт и потоки
+                tunnelServer = null;
                 startError = e.getMessage();
                 log.error("Не удалось запустить сервер reverse-proxy: {}", e.getMessage(), e);
             }

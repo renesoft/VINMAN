@@ -7,6 +7,7 @@ const RULES = ['allowWmi', 'denyWmi', 'allowBrand', 'denyBrand'];
 let state, profileId = null, editing = null, selected = new Set();
 let clockDelta = 0, clockOffset = 0;
 let batchActive = false;
+let nextBusy = false;
 const ALWAYS = {hourlyLimit: 0, workFrom: '00:00', workTo: '00:00', workDays: [1, 2, 3, 4, 5, 6, 7]};
 const isAlways = a => !a.hourlyLimit && a.workFrom === a.workTo && new Set(a.workDays).size === 7;
 const limitReached = (a, used) => a.hourlyLimit > 0 && used >= a.hourlyLimit;
@@ -78,7 +79,7 @@ function render() {
   $('#deleteProfile').hidden = !p;
   $('#cloneProfile').hidden = !p;
   $('#testSelect').disabled = !p;
-  $('#next').disabled = !p || batchActive;
+  $('#next').disabled = !p || batchActive || nextBusy;
   const acc = view?.accounts ?? [];
   selected = new Set([...selected].filter(id => acc.some(a => a.account.id === id)));
   renderLive(acc);
@@ -177,7 +178,7 @@ function showResult(r) {
   clearResult();
   if (r.entry) {
     $('#vin').textContent = r.entry.vin;
-    $('#vinMeta').textContent = `brand: ${r.entry.brand} · catalog: ${r.entry.catalog} · priority: ${r.entry.priority} · попыток: ${r.entry.try_count}`;
+    $('#vinMeta').textContent = `brand: ${r.entry.brand ?? '—'} · catalog: ${r.entry.catalog ?? '—'} · priority: ${r.entry.priority} · попыток: ${r.entry.try_count}`;
   }
   const st = $('#status');
   st.hidden = false;
@@ -209,9 +210,10 @@ $('#profileSelect').onchange = e => { profileId = e.target.value; selected.clear
 
 $('#next').onclick = guard(async () => {
   const btn = $('#next');
+  nextBusy = true;
   btn.disabled = true;
   try { showResult(await api(`/profiles/${profileId}/next-vin`, 'POST')); await load(); }
-  finally { btn.disabled = !profileId || batchActive; }
+  finally { nextBusy = false; btn.disabled = !profileId || batchActive; }
 });
 $('#copyApi').onclick = guard(async () => { await navigator.clipboard.writeText($('#apiUrl').textContent); toast('Скопировано'); });
 

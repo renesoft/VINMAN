@@ -49,7 +49,7 @@ function btShow(s) {
   $('#btAbort').hidden = !active || s.state === 'stopping';
   for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btFast', 'btLoop']) $('#' + id).disabled = active;
   if (!active) $('#btThreads').disabled = $('#btAll').checked;
-  $('#next').disabled = !profileId || active;
+  $('#next').disabled = !profileId || active || nextBusy;
   btLogins(s.logins);
   btPerf(s.perf);
   if (s.state === 'idle') return;
