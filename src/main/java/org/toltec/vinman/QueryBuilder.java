@@ -9,7 +9,7 @@ import java.util.concurrent.ThreadLocalRandom;
 /**
  * Тексты запросов, которые vinner выполняет при parse_list
  * (ProcessorIdle::idle, ParserManager, ProcessorBase::checkException, AccountPool).
- * НИЧЕГО из этого не выполняется.
+ * Это только образцы для показа; реальная запись (по одной строке) - в DbWriter.
  */
 public final class QueryBuilder {
     private QueryBuilder() {
@@ -55,7 +55,7 @@ public final class QueryBuilder {
                 List.of(logResult(c, 0, ""),
                         new Step("Записать результат по VIN", "Cache::put",
                                 "INSERT INTO vin_cache(cache_id, vin, data, format, source)\nVALUES (" + q(c.cacheId()) + ", "
-                                        + q(c.vin()) + ", " + q(RESULT_PLACEHOLDER) + ", '', " + q(c.account() + "@" + c.pool()) + ");"),
+                                        + q(c.vin()) + ", " + q(RESULT_PLACEHOLDER) + ", " + q(DbWriter.FORMAT) + ", " + q(c.account() + "@" + c.pool()) + ");"),
                         removeFromQueue(c),
                         counter(c, "success", "AccountPool::markSuccess")),
                 log(c, "INFO", "@@@@@ " + tag + " success")));

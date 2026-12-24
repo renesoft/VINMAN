@@ -35,11 +35,19 @@ public class ApiCaller {
     private static final int BODY_LIMIT = 100_000;
 
     /** Данные выданного вызова, нужные для лога и текста ошибок. */
-    public record Issued(String vin, String catalog, String account, String proxy) {
+    public record Issued(String vin, String catalog, String account, String proxy, String brand, String cacheId,
+                         String pool, long queueId, int maxUsage, long useAfter, String database) {
     }
 
     /** outcome - код вкладки исхода: ok, 404, 401, 402, 403, 406, err. status = 0, если ответа нет. */
-    public record Result(String outcome, String message, int status, List<String> log, String body) {
+    public record Result(String outcome, String message, int status, List<String> log, String body,
+                         String applyId, List<QueryBuilder.Step> plan) {
+    }
+
+    private final DbWriter writer;
+
+    public ApiCaller(DbWriter writer) {
+        this.writer = writer;
     }
 
     private final HttpClient client = HttpClient.newBuilder()
@@ -71,6 +79,13 @@ public class ApiCaller {
             throw new IllegalArgumentException("Этот вызов уже выполнен или устарел: получите VIN заново");
         }
         List<String> lines = new ArrayList<>();
+        Result r = execute(url, info, lines); // здесь body полный: он пойдёт в vin_cache
+        DbWriter.Prepared plan = writer.prepare(info, r.outcome(), r.message(), r.body());
+        return new Result(r.outcome(), r.message(), r.status(), r.log(), cut(r.body(), BODY_LIMIT),
+                plan.id(), plan.steps());
+    }
+
+    private Result execute(String url, Issued info, List<String> lines) {
         add(lines, info, "INFO", url.replaceAll("([?&]password=)[^&]*", "$1***"));
 
         HttpResponse<String> response;
@@ -134,14 +149,14 @@ public class ApiCaller {
         if (body.length() < 17) return fail(lines, info, "404", "Vin not found", status, body, null);
 
         add(lines, info, "INFO", "success");
-        return new Result("ok", "Данные получены (HTTP " + status + ")", status, lines, cut(body, BODY_LIMIT));
+        return new Result("ok", "Данные получены (HTTP " + status + ")", status, lines, body, null, List.of());
     }
 
     private static Result fail(List<String> lines, Issued info, String outcome, String message, int status,
                                String body, Throwable error) {
         add(lines, info, "ERROR", message);
         if (error != null) log.error("Ошибка вызова API для VIN {}", info.vin(), error);
-        return new Result(outcome, message, status, lines, cut(body, BODY_LIMIT));
+        return new Result(outcome, message, status, lines, body, null, List.of());
     }
 
     private static void add(List<String> lines, Issued info, String level, String message) {

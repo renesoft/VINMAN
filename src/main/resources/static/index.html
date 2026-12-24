@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VINMAN</title>
-<link rel="stylesheet" href="app.css?v=400.3">
+<link rel="stylesheet" href="app.css?v=400.4">
 </head>
 <body>
 <aside>
@@ -15,7 +15,7 @@
     <button data-page="settings">Настройки</button>
     <button data-page="proxy">Прокси</button>
   </nav>
-  <div class="safe"><i></i>База только для чтения:<br>изменяющие запросы не выполняются</div>
+  <div class="safe"><i></i>База меняется только по кнопке<br>«Занести в базу», по одной строке</div>
 </aside>
 
 <main>
@@ -41,6 +41,12 @@
       <div id="responseStatus" class="notice"></div>
       <b>Лог</b><pre id="responseLog" class="code wrap"></pre>
       <details id="responseBodyBox"><summary>Тело ответа</summary><pre id="responseBody" class="code wrap"></pre></details>
+    </div>
+    <div class="card" id="applyCard" hidden>
+      <div class="row between"><h2>Изменения в базе</h2><button id="applyDb" class="primary">Занести в базу</button></div>
+      <p class="muted">Одна транзакция: каждое изменение затрагивает одну строку, при любой ошибке отменяется всё.</p>
+      <div id="applyStatus" class="notice" hidden></div>
+      <div id="applySteps"></div>
     </div>
     <div class="card" id="beforeCard" hidden><h2>До вызова API <span class="tag">не выполняется</span></h2><div id="before"></div></div>
     <div class="card" id="outcomeCard" hidden>
@@ -204,7 +210,7 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=400.3"></script>
-<script src="proxy.js?v=400.3"></script>
+<script src="app.js?v=400.4"></script>
+<script src="proxy.js?v=400.4"></script>
 </body>
 </html>

@@ -1,0 +1,314 @@
+package org.toltec.vinman;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Единственный класс, который изменяет базу.
+ * Правила безопасности:
+ * 1) всё выполняется одной транзакцией, любая неожиданность - rollback целиком;
+ * 2) UPDATE и DELETE сначала блокируют ОДНУ строку (LIMIT 1 FOR UPDATE) и меняют только её по tableoid + ctid;
+ * 3) каждый изменяющий запрос обязан затронуть ровно 1 строку;
+ * 4) имена таблиц и колонок - только константы из этого файла, значения - только параметры;
+ * 5) SQL строится на сервере, из браузера приходит лишь одноразовый номер плана.
+ */
+@Service
+public class DbWriter {
+    private static final Logger log = LoggerFactory.getLogger(DbWriter.class);
+    static final String FORMAT = "json-2026-01";
+
+    private enum Kind { ACCOUNT, UPDATE, DELETE, PARSE_LOG, INSERT_IF_ABSENT }
+
+    /** Значение, которое станет известно во время выполнения. */
+    private enum Ref { ACCOUNT_ID, PARSE_LOG_ID }
+
+    private record Op(Kind kind, String title, String source, String table, String sql, List<Object> args,
+                      String where, List<Object> whereArgs) {
+    }
+
+    private record Plan(ApiCaller.Issued info, List<Op> ops) {
+    }
+
+    public record Prepared(String id, List<QueryBuilder.Step> steps) {
+    }
+
+    private final Store store;
+    private final DbService db;
+    private final Map<String, Plan> plans = new LinkedHashMap<>() {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Plan> eldest) {
+            return size() > 100;
+        }
+    };
+
+    public DbWriter(Store store, DbService db) {
+        this.store = store;
+        this.db = db;
+    }
+
+    /** Строит план изменений по исходу вызова API. Ничего не выполняет. */
+    public Prepared prepare(ApiCaller.Issued i, String outcome, String message, String body) {
+        if (i.vin().isBlank() || i.cacheId().isBlank() || i.pool().isBlank() || i.account().isBlank()) {
+            log.warn("План изменений не построен: пустые vin, cache_id, pool или account");
+            return new Prepared(null, List.of());
+        }
+        int delay;
+        synchronized (store) {
+            Model.Settings s = store.data().settings;
+            delay = switch (outcome) {
+                case "401" -> s.delay401;
+                case "402" -> s.delay402;
+                case "403" -> s.delay403;
+                default -> 0;
+            };
+        }
+        long now = System.currentTimeMillis() / 1000;
+        String source = i.account() + "@" + i.pool();
+        List<Op> ops = new ArrayList<>();
+
+        ops.add(new Op(Kind.ACCOUNT, "Найти или завести суточную запись аккаунта", "AccountPool::getAccountByName",
+                "account",
+                "INSERT INTO account(pool, name, used_amount, last_used, use_after, max_usage, date) "
+                        + "VALUES (?, ?, 0, 0, 0, ?, now()::date) RETURNING account_id",
+                List.of(i.pool(), i.account(), i.maxUsage()),
+                "pool = ? AND name = ? AND date = current_date", List.of(i.pool(), i.account())));
+        ops.add(account("Отметить использование аккаунта", "AccountPool::markAccount",
+                "last_used = ?, use_after = ?", now, i.useAfter()));
+        ops.add(queue(i, Kind.UPDATE, "Увеличить счётчик попыток VIN", "VinQueue::startParsing",
+                "try_count = try_count + 1, try_after = now() + interval '300 second'"));
+        ops.add(new Op(Kind.PARSE_LOG, "Открыть запись в журнале разбора", "ParseLog::markUsage", "parse_log",
+                "INSERT INTO parse_log(vin, catalog, account_name, account_pool) VALUES (?, ?, ?, ?) RETURNING parse_log_id",
+                List.of(i.vin(), i.catalog(), i.account(), i.pool()), null, List.of()));
+
+        int result = switch (outcome) {
+            case "ok" -> 0;
+            case "404", "406" -> 1;
+            case "401", "402", "403" -> 3;
+            default -> 2;
+        };
+        String note = switch (outcome) {
+            case "ok" -> "";
+            case "404" -> "Not found";
+            case "406" -> "Vin not supported";
+            case "401", "402", "403" -> "Access denied (" + outcome + ")";
+            default -> message.length() > 250 ? message.substring(0, 250) : message;
+        };
+        ops.add(new Op(Kind.UPDATE, "Закрыть запись в журнале", "ParseLog::markUsageResult", "parse_log",
+                "result = ?, note = ?, finished = now(), dump = 'YTowOnt9'", List.of(result, note),
+                "parse_log_id = ?", List.of(Ref.PARSE_LOG_ID)));
+
+        switch (outcome) {
+            case "ok" -> {
+                ops.add(new Op(Kind.INSERT_IF_ABSENT, "Записать результат по VIN (если его ещё нет)", "Cache::put",
+                        "vin_cache", "INSERT INTO vin_cache(cache_id, vin, data, format, source) VALUES (?, ?, ?, ?, ?)",
+                        List.of(i.cacheId(), i.vin(), body, FORMAT, source),
+                        "cache_id = ? AND vin = ?", List.of(i.cacheId(), i.vin())));
+                ops.add(queue(i, Kind.DELETE, "Удалить VIN из очереди", "VinQueue::remove", ""));
+                ops.add(counter("success", "AccountPool::markSuccess"));
+            }
+            case "404" -> {
+                ops.add(counter("not_found", "AccountPool::markNotFound"));
+                ops.add(queue(i, Kind.DELETE, "Удалить VIN из очереди", "VinQueue::remove", ""));
+                ops.add(new Op(Kind.INSERT_IF_ABSENT, "Заблокировать VIN (если ещё не заблокирован)", "Ban::blockVin",
+                        "vin_ban", "INSERT INTO vin_ban(catalog, brand, vin, cache_id, source) VALUES (?, ?, ?, ?, ?)",
+                        List.of(i.catalog(), i.brand(), i.vin(), i.cacheId(), source),
+                        "cache_id = ? AND vin = ?", List.of(i.cacheId(), i.vin())));
+            }
+            case "406" -> {
+                ops.add(counter("not_found", "AccountPool::markNotFound"));
+                ops.add(queue(i, Kind.DELETE, "Удалить VIN из очереди", "VinQueue::remove", ""));
+            }
+            case "401", "402", "403" -> {
+                ops.add(counter("access_denied", "AccountPool::markAccessDenied"));
+                ops.add(account("Отправить аккаунт на паузу", "AccountPool::freeAccount", "use_after = ?", now + delay));
+            }
+            default -> ops.add(counter("error", "AccountPool::markError"));
+        }
+
+        String id = UUID.randomUUID().toString();
+        synchronized (plans) {
+            plans.put(id, new Plan(i, List.copyOf(ops)));
+        }
+        return new Prepared(id, ops.stream().map(DbWriter::preview).toList());
+    }
+
+    private static Op account(String title, String source, String set, Object... args) {
+        return new Op(Kind.UPDATE, title, source, "account", set, List.of(args),
+                "account_id = ?", List.of(Ref.ACCOUNT_ID));
+    }
+
+    private static Op counter(String column, String source) {
+        return account("Обновить статистику аккаунта", source,
+                "used_amount = used_amount + 1, " + column + " = " + column + " + 1");
+    }
+
+    private static Op queue(ApiCaller.Issued i, Kind kind, String title, String source, String set) {
+        return new Op(kind, title, source, "vin_queue", set, List.of(),
+                "vin_queue_id = ? AND vin = ? AND cache_id = ?", List.of(i.queueId(), i.vin(), i.cacheId()));
+    }
+
+    /** Выполняет план один раз. */
+    public synchronized String apply(String id) throws SQLException {
+        Plan plan;
+        synchronized (plans) {
+            plan = plans.remove(id);
+        }
+        if (plan == null) throw new IllegalArgumentException("Эти изменения уже внесены или устарели");
+
+        boolean commitStarted = false;
+        try {
+            Model.Db config;
+            synchronized (store) {
+                config = store.data().settings.db;
+            }
+            if (!DbService.identity(config).equals(plan.info().database())) {
+                throw new SQLException("Настройки базы изменились после получения VIN");
+            }
+            try (Connection c = db.openForWrite(config)) {
+                try {
+                    try (Statement s = c.createStatement()) {
+                        s.execute("SET LOCAL lock_timeout = '10s'");
+                        s.execute("SET LOCAL statement_timeout = '30s'");
+                    }
+                    Map<Ref, Object> refs = new LinkedHashMap<>();
+                    for (Op op : plan.ops()) run(c, op, refs);
+                    commitStarted = true;
+                    c.commit();
+                } finally {
+                    if (!commitStarted) c.rollback();
+                }
+            }
+        } catch (SQLException | RuntimeException e) {
+            log.error("Изменения для VIN {} не внесены", plan.info().vin(), e);
+            if (commitStarted) {
+                throw new SQLException("Ошибка при commit, результат неизвестен - проверьте базу. " + e.getMessage(), e);
+            }
+            synchronized (plans) {
+                plans.put(id, plan); // ничего не изменено, можно повторить
+            }
+            throw new SQLException("Всё отменено, база не изменена. " + e.getMessage(), e);
+        }
+        log.info("Изменения для VIN {} внесены, операций: {}", plan.info().vin(), plan.ops().size());
+        return "Изменения внесены в базу";
+    }
+
+    private void run(Connection c, Op op, Map<Ref, Object> refs) throws SQLException {
+        switch (op.kind()) {
+            case ACCOUNT -> {
+                Object accountId = value(c, "SELECT account_id FROM account WHERE " + op.where() + " LIMIT 1 FOR UPDATE",
+                        op.whereArgs(), refs);
+                if (accountId == null) accountId = value(c, op.sql(), op.args(), refs);
+                if (accountId == null) throw new SQLException("Не получен account_id");
+                refs.put(Ref.ACCOUNT_ID, accountId);
+            }
+            case PARSE_LOG -> {
+                Object logId = value(c, op.sql(), op.args(), refs);
+                if (logId == null) throw new SQLException("Не получен parse_log_id");
+                refs.put(Ref.PARSE_LOG_ID, logId);
+            }
+            case INSERT_IF_ABSENT -> {
+                if (value(c, "SELECT 1 FROM " + op.table() + " WHERE " + op.where() + " LIMIT 1",
+                        op.whereArgs(), refs) == null) {
+                    one(c, op.sql(), op.args(), refs, op.title());
+                }
+            }
+            case UPDATE, DELETE -> {
+                String tableOid;
+                String ctid;
+                try (PreparedStatement s = statement(c, lockSql(op), op.whereArgs(), refs);
+                     ResultSet rs = s.executeQuery()) {
+                    if (!rs.next()) throw new SQLException(op.title() + ": строка не найдена в " + op.table());
+                    tableOid = rs.getString(1);
+                    ctid = rs.getString(2);
+                }
+                List<Object> args = new ArrayList<>(op.kind() == Kind.UPDATE ? op.args() : List.of());
+                args.add(tableOid);
+                args.add(ctid);
+                one(c, changeSql(op, "?::oid", "?::tid"), args, refs, op.title());
+            }
+        }
+    }
+
+    private static String lockSql(Op op) {
+        return "SELECT tableoid::text, ctid::text FROM " + op.table() + " WHERE " + op.where() + " LIMIT 1 FOR UPDATE";
+    }
+
+    private static String changeSql(Op op, String tableOid, String ctid) {
+        String head = op.kind() == Kind.DELETE ? "DELETE FROM " + op.table() : "UPDATE " + op.table() + " SET " + op.sql();
+        return head + " WHERE tableoid = " + tableOid + " AND ctid = " + ctid;
+    }
+
+    private static PreparedStatement statement(Connection c, String sql, List<Object> args, Map<Ref, Object> refs)
+            throws SQLException {
+        PreparedStatement s = c.prepareStatement(sql);
+        try {
+            for (int n = 0; n < args.size(); n++) {
+                Object v = args.get(n);
+                if (v instanceof Ref ref) v = refs.get(ref);
+                if (v == null) throw new SQLException("Нет значения параметра");
+                s.setObject(n + 1, v);
+            }
+        } catch (SQLException e) {
+            s.close();
+            throw e;
+        }
+        return s;
+    }
+
+    private static Object value(Connection c, String sql, List<Object> args, Map<Ref, Object> refs) throws SQLException {
+        try (PreparedStatement s = statement(c, sql, args, refs); ResultSet rs = s.executeQuery()) {
+            return rs.next() ? rs.getObject(1) : null;
+        }
+    }
+
+    private static void one(Connection c, String sql, List<Object> args, Map<Ref, Object> refs, String title)
+            throws SQLException {
+        try (PreparedStatement s = statement(c, sql, args, refs)) {
+            int count = s.executeUpdate();
+            if (count != 1) throw new SQLException(title + ": затронуто строк " + count + " вместо 1");
+        }
+    }
+
+    // ---- показ плана: те же строки SQL, что и при выполнении, с подставленными значениями ----
+
+    private static QueryBuilder.Step preview(Op op) {
+        String sql = switch (op.kind()) {
+            case ACCOUNT -> fill("SELECT account_id FROM account WHERE " + op.where() + " LIMIT 1 FOR UPDATE", op.whereArgs())
+                    + ";\n-- только если записи нет:\n" + fill(op.sql(), op.args()) + ";";
+            case PARSE_LOG -> fill(op.sql(), op.args()) + ";";
+            case INSERT_IF_ABSENT -> fill("SELECT 1 FROM " + op.table() + " WHERE " + op.where() + " LIMIT 1", op.whereArgs())
+                    + ";\n-- только если записи нет:\n" + fill(op.sql(), op.args()) + ";";
+            case UPDATE, DELETE -> fill(lockSql(op), op.whereArgs()) + ";\n-- ровно эта одна строка:\n"
+                    + fill(changeSql(op, "<tableoid>", "<ctid>"), op.kind() == Kind.UPDATE ? op.args() : List.of()) + ";";
+        };
+        return new QueryBuilder.Step(op.title(), op.source(), sql);
+    }
+
+    private static String fill(String sql, List<Object> args) {
+        String[] parts = sql.split("\\?", -1);
+        StringBuilder out = new StringBuilder(parts[0]);
+        for (int n = 1; n < parts.length; n++) {
+            Object v = args.get(n - 1);
+            if (v instanceof Ref ref) out.append(ref == Ref.ACCOUNT_ID ? "<account_id>" : "<parse_log_id>");
+            else if (v instanceof Number) out.append(v);
+            else {
+                String s = v.toString();
+                out.append(Sql.quote(s.length() > 200 ? s.substring(0, 200) + "… всего символов: " + s.length() : s));
+            }
+            out.append(parts[n]);
+        }
+        return out.toString();
+    }
+}

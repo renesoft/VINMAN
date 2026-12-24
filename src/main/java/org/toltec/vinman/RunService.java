@@ -130,7 +130,8 @@ public class RunService {
                 QueryBuilder.Context ctx = new QueryBuilder.Context(vin, brand, catalog, p.cacheId, queueId,
                         p.pool, key, accountId, maxUsage(a), u.useAfter);
                 String url = apiUrl(store.data().settings.api, a, vin);
-                api.register(url, new ApiCaller.Issued(vin, catalog, key, a.proxy));
+                api.register(url, new ApiCaller.Issued(vin, catalog, key, a.proxy, brand, p.cacheId, p.pool,
+                        queueId, maxUsage(a), u.useAfter, DbService.identity(store.data().settings.db)));
                 return new Response("ok",
                         "VIN передан аккаунту " + key + " (" + u.used + "/" + ScheduleSupport.limitText(a) + " за этот час"
                                 + (interval > 0 ? ", следующий по графику после " + time(u.useAfter) : "") + ")",

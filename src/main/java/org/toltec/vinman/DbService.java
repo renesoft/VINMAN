@@ -12,12 +12,28 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Properties;
 
-/** Единственное место работы с PostgreSQL. Только чтение: транзакция read-only + rollback. */
+/** Подключения к PostgreSQL. Чтение: read-only + rollback. Запись - только в DbWriter. */
 @Service
 public class DbService {
 
     public Connection open(Model.Db db) throws SQLException {
+        Connection c = connect(db, new Properties());
+        c.setReadOnly(true);
+        return c;
+    }
+
+    /** Только для DbWriter. Строковые параметры без типа - как литералы в запросах vinner. */
+    Connection openForWrite(Model.Db db) throws SQLException {
         Properties p = new Properties();
+        p.setProperty("stringtype", "unspecified");
+        return connect(db, p);
+    }
+
+    static String identity(Model.Db db) {
+        return db.host + ":" + db.port + "/" + db.database;
+    }
+
+    private Connection connect(Model.Db db, Properties p) throws SQLException {
         p.setProperty("user", db.user);
         p.setProperty("password", db.password);
         p.setProperty("connectTimeout", "5");
@@ -26,7 +42,6 @@ public class DbService {
                 .replace("+", "%20");
         Connection c = DriverManager.getConnection("jdbc:postgresql://" + db.host + ":" + db.port + "/" + name, p);
         c.setAutoCommit(false);
-        c.setReadOnly(true);
         return c;
     }
 

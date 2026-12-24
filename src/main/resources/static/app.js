@@ -155,12 +155,16 @@ function updateBulk() {
 
 const steps = items => items.map((s, i) => `<div class="step"><b>${i + 1}. ${esc(s.title)}</b><small>${esc(s.source)}</small><pre class="code">${esc(s.sql)}</pre></div>`).join('');
 
-let pendingUrl = null, openOutcome = () => {};
+let pendingUrl = null, pendingApply = null;
 
 function clearResult() {
   pendingUrl = null;
-  openOutcome = () => {};
+  pendingApply = null;
   $('#responseCard').hidden = true;
+  $('#applyCard').hidden = true;
+  $('#applyStatus').hidden = true;
+  $('#applyDb').disabled = false;
+  $('#applyDb').textContent = 'Занести в базу';
   $('#callApi').disabled = false;
   $('#callApi').textContent = 'Вызвать API';
   $('#vin').textContent = '—';
@@ -189,7 +193,6 @@ function showResult(r) {
     };
     $$('#tabs button').forEach(b => b.onclick = () => open(+b.dataset.i));
     open(0);
-    openOutcome = code => { const i = r.outcomes.findIndex(o => o.code === code); if (i >= 0) open(i); };
   }
   if (r.executed.length) { $('#executedCard').hidden = false; $('#executed').innerHTML = steps(r.executed); }
   if (r.skipped.length) { $('#skippedCard').hidden = false; $('#skipped').innerHTML = r.skipped.map(s => `<li>${esc(s)}</li>`).join(''); }
@@ -230,7 +233,40 @@ $('#callApi').onclick = guard(async () => {
   $('#responseLog').textContent = r.log.join('\n');
   $('#responseBodyBox').hidden = !r.body;
   $('#responseBody').textContent = r.body;
-  openOutcome(r.outcome);
+  // образцы запросов заменяются точным планом по этому ответу
+  $('#beforeCard').hidden = true;
+  $('#outcomeCard').hidden = true;
+  if (r.applyId) {
+    pendingApply = r.applyId;
+    $('#applyCard').hidden = false;
+    $('#applySteps').innerHTML = steps(r.plan);
+  }
+});
+
+$('#applyDb').onclick = guard(async () => {
+  const id = pendingApply, btn = $('#applyDb'), status = $('#applyStatus');
+  if (!id) return;
+  btn.disabled = true;
+  btn.textContent = 'Записываем…';
+  try {
+    const r = await api('/apply', 'POST', {id});
+    toast(r.message);
+    if (pendingApply !== id) return;
+    pendingApply = null;
+    btn.textContent = 'Занесено';
+    status.textContent = r.message;
+    status.className = 'notice';
+    status.hidden = false;
+  } catch (e) {
+    if (pendingApply === id) {
+      btn.disabled = false;
+      btn.textContent = 'Занести в базу';
+      status.textContent = e.message;
+      status.className = 'notice bad';
+      status.hidden = false;
+    }
+    throw e;
+  }
 });
 
 $('#newProfile').onclick = guard(async () => {

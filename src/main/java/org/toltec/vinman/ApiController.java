@@ -33,8 +33,10 @@ public class ApiController {
     private final RunService run;
 
     private final ApiCaller caller;
+    private final DbWriter writer;
 
-    public ApiController(Store store, DbService db, RunService run, ApiCaller caller) {
+    public ApiController(Store store, DbService db, RunService run, ApiCaller caller, DbWriter writer) {
+        this.writer = writer;
         this.caller = caller;
         this.store = store;
         this.db = db;
@@ -66,6 +68,9 @@ public class ApiController {
     }
 
     public record Call(String url) {
+    }
+
+    public record Apply(String id) {
     }
 
     public static class Csv {
@@ -195,6 +200,12 @@ public class ApiController {
     @PostMapping("/call-api")
     public ApiCaller.Result callApi(@RequestBody Call call) {
         return caller.call(call.url());
+    }
+
+    /** Единственный путь записи в базу: выполнить ранее показанный план. */
+    @PostMapping("/apply")
+    public Map<String, String> apply(@RequestBody Apply request) throws SQLException {
+        return Map.of("message", writer.apply(request.id()));
     }
 
     private static void validate(Model.Account a) {
