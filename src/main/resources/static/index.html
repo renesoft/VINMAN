@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VINMAN</title>
-<link rel="stylesheet" href="app.css?v=401.1">
+<link rel="stylesheet" href="app.css?v=401.2">
 </head>
 <body>
 <aside>
@@ -49,6 +49,14 @@
       <div class="notice" id="btMessage" hidden></div>
       <div class="stats" id="btStats"></div>
       <details id="btLogBox" hidden><summary>События (последние 100)</summary><pre class="code wrap" id="btLog"></pre></details>
+    </div>
+    <div class="card" id="btLoginCard" hidden>
+      <h2>Статистика по login</h2>
+      <p class="muted small">Успех, not found, ошибки и «за день» — за сегодня по включённым аккаунтам. Ошибки включают отказы доступа.</p>
+      <div class="scroll"><table>
+        <thead><tr><th>Login</th><th>За этот час / лимит</th><th>Успех</th><th>Not found</th><th>Ошибки</th><th>За день / лимит</th><th>Статус</th></tr></thead>
+        <tbody id="btLogins"></tbody>
+      </table></div>
     </div>
     <div class="card hero">
       <div><div class="eyebrow">Текущий VIN</div><div id="vin" class="vin">—</div><div id="vinMeta" class="muted">Нажмите «Получить VIN»</div></div>
@@ -233,8 +241,8 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=401.1"></script>
-<script src="proxy.js?v=401.1"></script>
-<script src="batch.js?v=401.1"></script>
+<script src="app.js?v=401.2"></script>
+<script src="proxy.js?v=401.2"></script>
+<script src="batch.js?v=401.2"></script>
 </body>
 </html>

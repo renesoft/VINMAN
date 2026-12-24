@@ -2,6 +2,17 @@
 const BT_STATES = {idle: 'не запущена', running: 'работает', paused: 'остановлена', stopping: 'завершается', finished: 'закончена'};
 let btBusy = false;
 
+function btLogins(items) {
+  $('#btLoginCard').hidden = !items.length;
+  const limit = n => n < 0 ? '∞' : n;
+  $('#btLogins').innerHTML = items.map(x => {
+    const kind = x.status === 'работает' ? ' on' : /пауза|отключ|остановлен/.test(x.status) ? ' wait' : '';
+    return `<tr><td><b>${esc(x.login)}</b><div class="muted small">аккаунтов: ${x.accounts} · в работе: ${x.inFlight}</div></td>
+      <td>${x.hourUsed} / ${limit(x.hourLimit)}</td><td>${x.ok}</td><td>${x.notFound}</td><td>${x.errors}</td>
+      <td>${x.dayUsed} / ${limit(x.dayLimit)}</td><td><span class="pill${kind}">${esc(x.status)}</span></td></tr>`;
+  }).join('');
+}
+
 function btShow(s) {
   const active = ['running', 'paused', 'stopping'].includes(s.state);
   const ended = batchActive && !active;
@@ -15,6 +26,7 @@ function btShow(s) {
   for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btLoop']) $('#' + id).disabled = active;
   if (!active) $('#btThreads').disabled = $('#btAll').checked;
   $('#next').disabled = !profileId || active;
+  btLogins(s.logins);
   if (s.state === 'idle') return;
   const name = state?.profiles.find(p => p.profile.id === s.profileId)?.profile.name ?? '';
   $('#btMessage').hidden = false;

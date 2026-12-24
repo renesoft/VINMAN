@@ -7,7 +7,10 @@ import org.springframework.stereotype.Service;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
@@ -19,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -60,10 +64,16 @@ public class BatchService {
 
     public record Status(String state, String message, String profileId, int threads, int accounts, int accountsOff,
                          int queued, int inFlight, int writing, int unwritten, long sent, long ok, long notFound,
-                         long denied, long errors, long skipped, long written, List<String> events) {
+                         long denied, long errors, long skipped, long written, List<String> events,
+                         List<LoginStat> logins) {
         static Status idle() {
-            return new Status("idle", "", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, List.of());
+            return new Status("idle", "", null, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, List.of(), List.of());
         }
+    }
+
+    /** Сводка по одному login. Лимит -1 = без ограничения. */
+    public record LoginStat(String login, int accounts, long hourUsed, long hourLimit, long dayUsed, long dayLimit,
+                            long ok, long notFound, long errors, int inFlight, String status) {
     }
 
     private final Store store;
@@ -137,6 +147,9 @@ public class BatchService {
         long readyAt; // мс
         int errors;
         boolean off;
+        boolean busy;
+        // за сегодня: из таблицы account плюс ответы этого запуска
+        long dayUsed, ok, notFound, failed;
     }
 
     private record Vin(long queueId, String vin, String brand, String catalog) {
@@ -187,6 +200,9 @@ public class BatchService {
         boolean exhausted;
         boolean dirty;
         boolean done;
+        LocalDate day = LocalDate.now();
+        List<LoginStat> logins = List.of();
+        long lastStats;
 
         Run(String profileId, Options opt) {
             this.opt = opt;
@@ -327,12 +343,11 @@ public class BatchService {
                     idle.add(acc);
                     continue;
                 }
-                boolean available;
+                boolean canSend;
                 synchronized (store) {
-                    available = ScheduleSupport.isWorkingTime(acc.a, time)
-                            && !ScheduleSupport.limitReached(acc.a, run.usage(acc.a, time).used);
+                    canSend = available(acc, time);
                 }
-                if (!available) {
+                if (!canSend) {
                     acc.readyAt = now + 5000; // проверим позже, не перебирая на каждом круге
                     idle.add(acc);
                     continue;
@@ -348,6 +363,24 @@ public class BatchService {
             }
             if (!queue.isEmpty() && inFlight == 0) message = "Ожидание свободных аккаунтов или задержки";
             else message = "Работает";
+        }
+
+        /** График, часовой и дневной лимит. Вызывать под блокировкой store. */
+        private boolean available(Acc acc, ZonedDateTime time) {
+            return ScheduleSupport.isWorkingTime(acc.a, time)
+                    && !ScheduleSupport.limitReached(acc.a, run.usage(acc.a, time).used)
+                    && !dayReached(acc);
+        }
+
+        private boolean dayReached(Acc acc) {
+            return acc.a.hourlyLimit > 0 && acc.dayUsed >= RunService.maxUsage(acc.a);
+        }
+
+        private void newDay() {
+            LocalDate today = LocalDate.now();
+            if (today.equals(day)) return;
+            day = today;
+            for (Acc a : accounts) a.dayUsed = a.ok = a.notFound = a.failed = 0;
         }
 
         private boolean matches(Acc acc, Vin v) {
@@ -384,6 +417,7 @@ public class BatchService {
                     profile.cacheId, profile.pool, v.queueId(), RunService.maxUsage(acc.a), useAfter, database);
             Job job = new Job(acc, v, info);
             free.poll();
+            acc.busy = true;
             inFlight++;
             sent++;
             try {
@@ -451,6 +485,7 @@ public class BatchService {
 
         private void release(Job job) {
             inFlight--;
+            job.acc().busy = false;
             free.add(System.currentTimeMillis() + Math.round(opt.delaySeconds * 1000));
             idle.add(job.acc());
         }
@@ -487,6 +522,13 @@ public class BatchService {
                 return;
             }
             apiDown = 0;
+            newDay();
+            acc.dayUsed++;
+            switch (d.result().outcome()) {
+                case "ok" -> acc.ok++;
+                case "404", "406" -> acc.notFound++;
+                default -> acc.failed++;
+            }
             if (opt.writeDb) saved(job.vin().vin(), failed);
             String outcome = d.result().outcome();
             long rest = 0;
@@ -523,8 +565,7 @@ public class BatchService {
                 List<Model.Rules> rules = new ArrayList<>();
                 synchronized (store) {
                     for (Acc a : accounts) {
-                        if (!a.off && a.readyAt <= lastSelect && ScheduleSupport.isWorkingTime(a.a, time)
-                                && !ScheduleSupport.limitReached(a.a, run.usage(a.a, time).used)) {
+                        if (!a.off && a.readyAt <= lastSelect && available(a, time)) {
                             rules.add(a.a.rules);
                         }
                     }
@@ -566,14 +607,27 @@ public class BatchService {
             }
         }
 
-        /** Паузы аккаунтов из таблицы account (как в ручном режиме). */
+        /** Паузы и счётчики за сегодня из таблицы account. */
         private void loadPauses(Connection c) throws SQLException {
             Map<String, Long> pauses = new HashMap<>();
-            for (Map<String, Object> row : db.all(c, "select name, max(use_after) as use_after from account where pool = "
+            Map<String, Map<String, Object>> today = new HashMap<>();
+            for (Map<String, Object> row : db.all(c, "select name, max(use_after) as use_after,"
+                    + " sum(used_amount) as used, sum(success) as ok, sum(not_found) as not_found,"
+                    + " sum(error) as error, sum(access_denied) as denied from account where pool = "
                     + Sql.quote(profile.pool) + " and date = current_date group by name")) {
-                if (row.get("use_after") instanceof Number n) pauses.put(String.valueOf(row.get("name")), n.longValue());
+                String name = String.valueOf(row.get("name"));
+                today.put(name, row);
+                pauses.put(name, number(row, "use_after"));
             }
-            for (Acc a : accounts) a.readyAt = Math.max(a.readyAt, pauses.getOrDefault(a.key, 0L) * 1000);
+            day = LocalDate.now();
+            for (Acc a : accounts) {
+                a.readyAt = Math.max(a.readyAt, pauses.getOrDefault(a.key, 0L) * 1000);
+                Map<String, Object> row = today.getOrDefault(a.key, Map.of());
+                a.dayUsed = number(row, "used");
+                a.ok = number(row, "ok");
+                a.notFound = number(row, "not_found");
+                a.failed = number(row, "error") + number(row, "denied");
+            }
         }
 
         /** VIN пачки, уже лежащие в vin_cache или vin_ban. */
@@ -611,6 +665,73 @@ public class BatchService {
             });
         }
 
+        // ---- статистика по login ----
+
+        private List<LoginStat> loginStats() {
+            newDay();
+            ZonedDateTime time = ZonedDateTime.now();
+            Map<String, List<Acc>> groups = new TreeMap<>();
+            for (Acc a : accounts) groups.computeIfAbsent(a.a.login, k -> new ArrayList<>()).add(a);
+            List<LoginStat> result = new ArrayList<>();
+            synchronized (store) {
+                groups.forEach((login, list) -> result.add(loginStat(login, list, time)));
+            }
+            return List.copyOf(result);
+        }
+
+        private LoginStat loginStat(String login, List<Acc> list, ZonedDateTime time) {
+            long now = System.currentTimeMillis();
+            long hourUsed = 0, hourLimit = 0, dayUsed = 0, dayLimit = 0, okCount = 0, missing = 0, failed = 0;
+            boolean noHourLimit = false, noDayLimit = false;
+            int busy = 0, alive = 0, ready = 0, byHour = 0, byDay = 0, byPause = 0;
+            long until = Long.MAX_VALUE;
+            for (Acc a : list) {
+                int used = run.usage(a.a, time).used;
+                boolean working = ScheduleSupport.isWorkingTime(a.a, time);
+                hourUsed += used;
+                dayUsed += a.dayUsed;
+                okCount += a.ok;
+                missing += a.notFound;
+                failed += a.failed;
+                if (a.busy) busy++;
+                // в лимит часа входят те, кто сейчас в рабочем окне или уже работал в этот час
+                if (working || used > 0) {
+                    if (a.a.hourlyLimit <= 0) noHourLimit = true;
+                    else hourLimit += a.a.hourlyLimit;
+                }
+                if (a.a.workDays.contains(time.getDayOfWeek().getValue())) {
+                    if (a.a.hourlyLimit <= 0) noDayLimit = true;
+                    else dayLimit += RunService.maxUsage(a.a);
+                }
+                if (a.off) continue;
+                alive++;
+                if (!working) continue;
+                if (dayReached(a)) byDay++;
+                else if (ScheduleSupport.limitReached(a.a, used)) byHour++;
+                else if (a.readyAt > now + 5000) {
+                    byPause++;
+                    until = Math.min(until, a.readyAt);
+                } else ready++;
+            }
+            String text;
+            if (busy > 0) text = "работает";
+            else if (done) text = "запуск закончен";
+            else if (paused || abort) text = "остановлен";
+            else if (alive == 0) text = "отключён: ошибки";
+            else if (ready > 0) text = queue.isEmpty() ? "ждёт VIN" : "работает";
+            else if (byHour > 0) text = "пауза: часовой лимит";
+            else if (byDay > 0) text = "пауза: дневной лимит";
+            else if (byPause > 0) text = "пауза до " + Instant.ofEpochMilli(until).atZone(ZoneId.systemDefault())
+                    .format(DateTimeFormatter.ofPattern("dd.MM HH:mm"));
+            else text = "вне рабочего времени";
+            return new LoginStat(login, list.size(), hourUsed, noHourLimit ? -1 : hourLimit, dayUsed,
+                    noDayLimit ? -1 : dayLimit, okCount, missing, failed, busy, text);
+        }
+
+        private long number(Map<String, Object> row, String column) {
+            return row.get(column) instanceof Number n ? n.longValue() : 0;
+        }
+
         // ---- служебное ----
 
         /** vinman.json большой: сохраняется не на каждый запрос, а раз в 5 секунд. */
@@ -632,9 +753,14 @@ public class BatchService {
 
         void publish() {
             String state = done ? "finished" : abort ? "stopping" : paused ? "paused" : "running";
+            // сводка по тысячам аккаунтов считается не чаще раза в секунду
+            if (done || System.currentTimeMillis() - lastStats >= 1000) {
+                lastStats = System.currentTimeMillis();
+                logins = loginStats();
+            }
             status = new Status(state, message, profile.id, threads, accounts.size(),
                     (int) accounts.stream().filter(a -> a.off).count(), queue.size(), inFlight, writing.get(),
-                    unwritten.size(), sent, ok, notFound, denied, errors, skipped, written, List.copyOf(lines));
+                    unwritten.size(), sent, ok, notFound, denied, errors, skipped, written, List.copyOf(lines), logins);
         }
     }
 }
