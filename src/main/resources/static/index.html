@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VINMAN</title>
-<link rel="stylesheet" href="app.css?v=405.1">
+<link rel="stylesheet" href="app.css?v=405.2">
 </head>
 <body>
 <aside>
@@ -38,6 +38,8 @@
         <label class="check wide"><input type="checkbox" id="btFast"> Оптимизированное соединение (быстрая запись в базу)</label>
         <label class="check wide"><input type="checkbox" id="btLoop"> Брать следующие пачки, пока в очереди есть VIN</label>
         <label class="check wide"><input type="checkbox" id="btSticky"> Ассоциировать аккаунт с брендом (следующий VIN — того же бренда, что и последний успешный)</label>
+        <label class="check wide"><input type="checkbox" id="btReDb"> Переподключение к базе (повтор через 15 сек)</label>
+        <label class="check wide"><input type="checkbox" id="btReApi"> Переподключение к API (повтор через 15 сек)</label>
       </div>
       <div class="row end-row">
         <button type="button" class="ghost" id="btSingle">Запустить в 1 поток</button>
@@ -256,8 +258,8 @@ app.reverse-proxy.server.tunnel-port=28702</pre>
 </dialog>
 
 <div id="toast"></div>
-<script src="app.js?v=405.1"></script>
-<script src="proxy.js?v=405.1"></script>
-<script src="batch.js?v=405.1"></script>
+<script src="app.js?v=405.2"></script>
+<script src="proxy.js?v=405.2"></script>
+<script src="batch.js?v=405.2"></script>
 </body>
 </html>

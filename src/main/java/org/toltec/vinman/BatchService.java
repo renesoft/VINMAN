@@ -51,6 +51,7 @@ public class BatchService {
     private static final int MAX_ACCOUNT_ERRORS = 6;       // как parse_list в vinner
     private static final int API_DOWN_LIMIT = 5;
     private static final int DB_FAIL_LIMIT = 3;
+    private static final int RECONNECT_SECONDS = 15;
     private static final int EVENT_LINES = 100;
 
     public static class Options {
@@ -67,6 +68,10 @@ public class BatchService {
         public boolean fastDb;
         /** Ассоциировать аккаунт с брендом последнего успешного VIN. */
         public boolean stickyBrand;
+        /** При потере связи с базой пробовать снова через RECONNECT_SECONDS. */
+        public boolean reconnectDb;
+        /** То же для API. */
+        public boolean reconnectApi;
     }
 
     public record Status(String state, String message, String profileId, int threads, int accounts, int accountsOff,
@@ -137,6 +142,7 @@ public class BatchService {
             case "pause" -> {
                 r.paused = true;
                 r.events.add(() -> {
+                    r.retryAt = 0; // пользователь остановил - автопереподключение отменяется
                     if (r.paused) r.message = "Остановлено пользователем";
                 });
             }
@@ -180,7 +186,7 @@ public class BatchService {
     private record Job(Acc acc, Vin vin, ApiCaller.Issued info, long sentAt) {
     }
 
-    private record Unwritten(String vin, DbWriter.Plan plan) {
+    private record Unwritten(String vin, DbWriter.Plan plan, boolean connectionLost) {
     }
 
     /** Один запуск. Поля без volatile меняет только поток диспетчера. */
@@ -224,6 +230,10 @@ public class BatchService {
         boolean exhausted;
         boolean dirty;
         boolean done;
+        /** Когда пробовать переподключиться, мс; 0 - не запланировано. */
+        long retryAt;
+        /** Перед продолжением проверить базу. */
+        boolean dbLost;
         LocalDate day = LocalDate.now();
         List<LoginStat> logins = List.of();
         long lastStats;
@@ -317,6 +327,7 @@ public class BatchService {
                         + (unwritten.isEmpty() ? "" : ", не записано результатов: " + unwritten.size()));
                 return;
             }
+            if (paused && retryAt > 0 && System.currentTimeMillis() >= retryAt) reconnect();
             if (paused) return;
 
             // пока выборка даёт VIN - почти сразу, впустую - не чаще раза в 5 секунд
@@ -348,8 +359,44 @@ public class BatchService {
             event("Пауза: " + reason);
         }
 
+        /** Связь потеряна: пауза с автоматическим продолжением. Остановку по другой причине не отменяет. */
+        private void lose(boolean database, String reason) {
+            if (paused && retryAt == 0) return;
+            if (database) dbLost = true;
+            if (retryAt > 0) return; // попытка уже запланирована
+            retryAt = System.currentTimeMillis() + RECONNECT_SECONDS * 1000L;
+            pause(reason + ". Переподключение через " + RECONNECT_SECONDS + " сек");
+        }
+
+        private void reconnect() {
+            if (dbLost) {
+                try (Connection c = db.open(settings.db)) {
+                    event("Связь с базой восстановлена");
+                } catch (SQLException e) {
+                    log.warn("Переподключение к базе не удалось: {}", e.getMessage());
+                    retryAt = System.currentTimeMillis() + RECONNECT_SECONDS * 1000L;
+                    message = "Нет связи с базой. Следующая попытка через " + RECONNECT_SECONDS + " сек";
+                    event(message);
+                    return;
+                }
+            }
+            resume(); // API проверяется самими запросами
+        }
+
+        private boolean connectionLost(Throwable error) {
+            for (Throwable t = error; t != null; t = t.getCause()) {
+                if (t instanceof java.io.IOException) return true;
+                if (t instanceof SQLException s && s.getSQLState() != null
+                        && (s.getSQLState().startsWith("08") || s.getSQLState().startsWith("57P")
+                        || s.getSQLState().equals("53300"))) return true;
+            }
+            return false;
+        }
+
         void resume() {
             paused = false;
+            retryAt = 0;
+            dbLost = false;
             apiDown = 0;
             dbFails = 0;
             exhausted = false;
@@ -617,7 +664,7 @@ public class BatchService {
             log.error("VIN {}: не записано в базу", vin, last);
             String text = last == null ? "прервано" : last.getMessage();
             events.add(() -> event(vin + ": не записано. " + text));
-            return new Unwritten(vin, plan);
+            return new Unwritten(vin, plan, connectionLost(last));
         }
 
         // ---- события ----
@@ -636,7 +683,9 @@ public class BatchService {
                 held.remove(vin);
             } else {
                 unwritten.add(failed);
-                if (++dbFails >= DB_FAIL_LIMIT && !paused) pause("База не принимает записи, проверьте PostgreSQL");
+                dbFails++;
+                if (opt.reconnectDb && failed.connectionLost()) lose(true, "Нет связи с базой");
+                else if (dbFails >= DB_FAIL_LIMIT && !paused) pause("База не принимает записи, проверьте PostgreSQL");
             }
         }
 
@@ -658,7 +707,9 @@ public class BatchService {
                 sent--;
                 queue.addFirst(job.vin());
                 acc.readyAt = System.currentTimeMillis() + 5000;
-                if (++apiDown >= API_DOWN_LIMIT && !paused) pause(d.result().message());
+                apiDown++;
+                if (opt.reconnectApi) lose(false, d.result().message());
+                else if (apiDown >= API_DOWN_LIMIT && !paused) pause(d.result().message());
                 return;
             }
             apiDown = 0;
@@ -738,7 +789,13 @@ public class BatchService {
                             brand == null ? "" : brand.toString().trim(),
                             catalog == null ? "" : catalog.toString().trim()));
                 }
-                Set<String> known = known(c, fresh);
+                Set<String> known;
+                try {
+                    known = known(c, fresh);
+                } catch (SQLException e) {
+                    fresh.forEach(v -> held.remove(v.vin())); // выберутся снова после восстановления
+                    throw e;
+                }
                 int added = 0;
                 for (Vin v : fresh) {
                     if (known.contains(v.vin())) drop(v);
@@ -753,7 +810,8 @@ public class BatchService {
                 if (added > 0) event("Выбрано из очереди VIN: " + added);
             } catch (SQLException e) {
                 log.error("Не удалось выбрать VIN", e);
-                pause("Ошибка PostgreSQL: " + e.getMessage());
+                if (opt.reconnectDb && connectionLost(e)) lose(true, "Нет связи с базой: " + e.getMessage());
+                else pause("Ошибка PostgreSQL: " + e.getMessage());
             }
         }
 
@@ -955,7 +1013,7 @@ public class BatchService {
         }
 
         void publish() {
-            String state = done ? "finished" : abort ? "stopping" : paused ? "paused" : "running";
+            String state = done ? "finished" : abort ? "stopping" : paused && retryAt > 0 ? "reconnect" : paused ? "paused" : "running";
             // сводка по тысячам аккаунтов считается не чаще раза в секунду
             if (done || System.currentTimeMillis() - lastStats >= 1000) {
                 lastStats = System.currentTimeMillis();

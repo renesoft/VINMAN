@@ -1,5 +1,5 @@
 // Пакетная обработка: запуск, пауза и опрос состояния
-const BT_STATES = {idle: 'не запущена', running: 'работает', paused: 'остановлена', stopping: 'завершается', finished: 'закончена'};
+const BT_STATES = {idle: 'не запущена', running: 'работает', paused: 'остановлена', stopping: 'завершается', finished: 'закончена', reconnect: 'переподключение'};
 let btBusy = false;
 
 function btLogins(items) {
@@ -38,16 +38,16 @@ function btPerf(p) {
 }
 
 function btShow(s) {
-  const active = ['running', 'paused', 'stopping'].includes(s.state);
+  const active = ['running', 'paused', 'reconnect', 'stopping'].includes(s.state);
   const ended = batchActive && !active;
   batchActive = active;
   $('#btState').textContent = BT_STATES[s.state];
   $('#btState').className = 'pill' + (s.state === 'running' ? ' on' : active ? ' wait' : '');
   $('#btSingle').hidden = $('#btMulti').hidden = active;
-  $('#btPause').hidden = s.state !== 'running';
-  $('#btResume').hidden = s.state !== 'paused';
+  $('#btPause').hidden = !['running', 'reconnect'].includes(s.state);
+  $('#btResume').hidden = !['paused', 'reconnect'].includes(s.state);
   $('#btAbort').hidden = !active || s.state === 'stopping';
-  for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btFast', 'btLoop', 'btSticky']) $('#' + id).disabled = active;
+  for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btFast', 'btLoop', 'btSticky', 'btReDb', 'btReApi']) $('#' + id).disabled = active;
   if (!active) $('#btThreads').disabled = $('#btAll').checked;
   $('#next').disabled = !profileId || active || nextBusy;
   btLogins(s.logins);
@@ -56,7 +56,7 @@ function btShow(s) {
   const name = state?.profiles.find(p => p.profile.id === s.profileId)?.profile.name ?? '';
   $('#btMessage').hidden = false;
   $('#btMessage').textContent = `${name}: ${s.message}`;
-  $('#btMessage').className = 'notice' + (s.state === 'paused' ? ' warn' : '');
+  $('#btMessage').className = 'notice' + (['paused', 'reconnect'].includes(s.state) ? ' warn' : '');
   $('#btStats').innerHTML = [['Потоков / аккаунтов', `${s.threads} / ${s.accounts}`], ['Отключено аккаунтов', s.accountsOff],
     ['VIN в пачке', s.queued], ['Ждут ответа', s.inFlight], ['Пишутся в базу', s.writing], ['Не записано', s.unwritten],
     ['Отправлено', s.sent], ['Успех', s.ok], ['Не найдено', s.notFound], ['Отказ доступа', s.denied], ['Ошибки', s.errors],
@@ -76,7 +76,8 @@ async function btStart(threads) {
   $('#btSingle').disabled = $('#btMulti').disabled = true;
   try {
     btShow(await api(`/profiles/${profileId}/batch`, 'POST', {threads, delaySeconds: +$('#btDelay').value,
-      rampMillis: Math.round(+$('#btRamp').value), continuous: $('#btLoop').checked, writeDb, fastDb: $('#btFast').checked, stickyBrand: $('#btSticky').checked}));
+      rampMillis: Math.round(+$('#btRamp').value), continuous: $('#btLoop').checked, writeDb, fastDb: $('#btFast').checked, stickyBrand: $('#btSticky').checked,
+      reconnectDb: $('#btReDb').checked, reconnectApi: $('#btReApi').checked}));
   } finally { $('#btSingle').disabled = $('#btMulti').disabled = false; }
 }
 
