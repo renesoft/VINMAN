@@ -19,6 +19,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
@@ -64,6 +65,8 @@ public class BatchService {
         public boolean writeDb = true;
         /** Быстрая запись: постоянные соединения и один пакет запросов на результат. */
         public boolean fastDb;
+        /** Ассоциировать аккаунт с брендом последнего успешного VIN. */
+        public boolean stickyBrand;
     }
 
     public record Status(String state, String message, String profileId, int threads, int accounts, int accountsOff,
@@ -163,6 +166,7 @@ public class BatchService {
         String key;
         String ruleKey;
         long readyAt; // мс
+        String brand = ""; // запомненный бренд (в нижнем регистре), "" - нет
         int errors;
         boolean off;
         boolean busy;
@@ -258,6 +262,7 @@ public class BatchService {
                     acc.ruleKey = r.allowWmi + "|" + r.denyWmi + "|" + r.allowBrand + "|" + r.denyBrand;
                     Model.Usage u = run.usage(a, ZonedDateTime.now());
                     if (a.hourlyLimit > 0) acc.readyAt = u.useAfter * 1000;
+                    if (opt.stickyBrand) acc.brand = brandKey(u.brand);
                     accounts.add(acc);
                 }
             }
@@ -365,6 +370,14 @@ public class BatchService {
         }
 
         private void dispatch() {
+            if (opt.stickyBrand) dispatchByBrand();
+            else dispatchAny();
+            if (paused) return; // не затирать причину паузы
+            if (!queue.isEmpty() && inFlight == 0) message = "Ожидание свободных аккаунтов или задержки";
+            else if (inFlight > 0) message = "Работает";
+        }
+
+        private void dispatchAny() {
             long now = System.currentTimeMillis();
             ZonedDateTime time = ZonedDateTime.now();
             Set<String> noVin = new HashSet<>();
@@ -397,9 +410,81 @@ public class BatchService {
                 send(acc, vin, time);
                 if (opt.rampMillis > 0) nextSend = Math.max(nextSend + opt.rampMillis, now - 100);
             }
-            if (paused) return; // не затирать причину паузы
-            if (!queue.isEmpty() && inFlight == 0) message = "Ожидание свободных аккаунтов или задержки";
-            else if (inFlight > 0) message = "Работает";
+        }
+
+        // ---- привязка аккаунтов к брендам ----
+
+        private boolean canDispatch(long now) {
+            return !queue.isEmpty() && !paused && !abort && writing.get() < MAX_WRITE_BACKLOG
+                    && !free.isEmpty() && free.peek() <= now && nextSend <= now;
+        }
+
+        /** Раздача с учётом запомненных брендов: VIN идут по порядку очереди, аккаунт подбирается под VIN. */
+        private void dispatchByBrand() {
+            long now = System.currentTimeMillis();
+            if (!canDispatch(now)) return;
+            ZonedDateTime time = ZonedDateTime.now();
+            List<Acc> ready = new ArrayList<>(); // в порядке простоя
+            synchronized (store) {
+                for (Acc acc : idle) {
+                    if (acc.off || acc.readyAt > now) continue;
+                    if (available(acc, time)) ready.add(acc);
+                    else acc.readyAt = now + 5000;
+                }
+            }
+            /* есть ли в очереди VIN запомненного бренда, подходящий аккаунту; действительно до следующей отправки */
+            Map<Acc, Boolean> ownWork = new HashMap<>();
+            for (Vin v : new ArrayList<>(queue)) {
+                if (ready.isEmpty() || !canDispatch(now)) return;
+                Acc acc = pick(v, ready, ownWork);
+                if (acc == null) continue;
+                String brand = brandKey(v.brand());
+                if (!brand.isEmpty() && !acc.brand.isEmpty() && !brand.equals(acc.brand)) remember(acc, brand);
+                ready.remove(acc);
+                idle.remove(acc);
+                queue.remove(v);
+                ownWork.clear();
+                send(acc, v, time);
+                if (opt.rampMillis > 0) nextSend = Math.max(nextSend + opt.rampMillis, now - 100);
+            }
+        }
+
+        /**
+         * Аккаунт для VIN: 1) свободный с этим брендом; 2) свободный без бренда;
+         * 3) свободный с другим брендом, для которого в очереди нет VIN, - его бренд заменяется.
+         */
+        private Acc pick(Vin v, List<Acc> ready, Map<Acc, Boolean> ownWork) {
+            String brand = brandKey(v.brand());
+            Acc unbound = null;
+            Acc other = null;
+            for (Acc acc : ready) {
+                if (!matches(acc, v)) continue;
+                if (!brand.isEmpty() && brand.equals(acc.brand)) return acc;
+                if (acc.brand.isEmpty()) {
+                    if (unbound == null) unbound = acc;
+                } else if (other == null && !ownWork.computeIfAbsent(acc, this::hasOwnWork)) {
+                    other = acc;
+                }
+            }
+            return unbound != null ? unbound : other;
+        }
+
+        private boolean hasOwnWork(Acc acc) {
+            return queue.stream().anyMatch(v -> acc.brand.equals(brandKey(v.brand())) && matches(acc, v));
+        }
+
+        private String brandKey(String brand) {
+            return brand == null ? "" : brand.trim().toLowerCase(Locale.ROOT);
+        }
+
+        /** Запоминает бренд аккаунта; сохраняется в vinman.json вместе со счётчиками. */
+        private void remember(Acc acc, String brand) {
+            if (brand.equals(acc.brand)) return;
+            acc.brand = brand;
+            synchronized (store) {
+                run.usage(acc.a, ZonedDateTime.now()).brand = brand;
+            }
+            dirty = true;
         }
 
         /** График, часовой и дневной лимит. Вызывать под блокировкой store. */
@@ -590,7 +675,11 @@ public class BatchService {
             String outcome = d.result().outcome();
             long rest = 0;
             switch (outcome) {
-                case "ok" -> ok++;
+                case "ok" -> {
+                    ok++;
+                    String brand = brandKey(job.vin().brand());
+                    if (opt.stickyBrand && !brand.isEmpty()) remember(acc, brand);
+                }
                 case "404", "406" -> notFound++;
                 case "401" -> rest = settings.delay401;
                 case "402" -> rest = settings.delay402;

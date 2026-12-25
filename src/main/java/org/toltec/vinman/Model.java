@@ -96,5 +96,7 @@ public final class Model {
         public int used;
         public long lastUsed;
         public long useAfter;
+        /** Бренд аккаунта для режима «ассоциировать аккаунт с брендом» */
+        public String brand = "";
     }
 }

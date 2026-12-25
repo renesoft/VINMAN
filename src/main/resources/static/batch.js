@@ -47,7 +47,7 @@ function btShow(s) {
   $('#btPause').hidden = s.state !== 'running';
   $('#btResume').hidden = s.state !== 'paused';
   $('#btAbort').hidden = !active || s.state === 'stopping';
-  for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btFast', 'btLoop']) $('#' + id).disabled = active;
+  for (const id of ['btThreads', 'btAll', 'btDelay', 'btRamp', 'btWrite', 'btFast', 'btLoop', 'btSticky']) $('#' + id).disabled = active;
   if (!active) $('#btThreads').disabled = $('#btAll').checked;
   $('#next').disabled = !profileId || active || nextBusy;
   btLogins(s.logins);
@@ -76,7 +76,7 @@ async function btStart(threads) {
   $('#btSingle').disabled = $('#btMulti').disabled = true;
   try {
     btShow(await api(`/profiles/${profileId}/batch`, 'POST', {threads, delaySeconds: +$('#btDelay').value,
-      rampMillis: Math.round(+$('#btRamp').value), continuous: $('#btLoop').checked, writeDb, fastDb: $('#btFast').checked}));
+      rampMillis: Math.round(+$('#btRamp').value), continuous: $('#btLoop').checked, writeDb, fastDb: $('#btFast').checked, stickyBrand: $('#btSticky').checked}));
   } finally { $('#btSingle').disabled = $('#btMulti').disabled = false; }
 }
 
